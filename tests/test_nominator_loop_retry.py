@@ -5,6 +5,7 @@ the loop marks the item failed and moves on, so one throttle burns every
 remaining candidate in a long queue.
 """
 
+import json
 import re
 import shutil
 import subprocess
@@ -12,13 +13,15 @@ from pathlib import Path
 
 import pytest
 
+from ai_codescan.nomination_batches import write_candidate_batches
+
 SKILL_DIR = Path(__file__).resolve().parents[1] / "ai_codescan" / "skills" / "wide_nominator"
 LOOP_SH = SKILL_DIR / "scripts" / "loop.sh"
 
 _ID_LINE = re.compile(r"^- \[[ xX]\]\s*(N-\d+)\s*\|", re.MULTILINE)
 
 _BLOCK = (
-    "<<<AI_CODESCAN_NOMINATION:STREAM=A>>>\n"
+    "<<<AI_CODESCAN_NOMINATION:CANDIDATE=__CANDIDATE_ID__:STREAM=A>>>\n"
     "- [ ] N-001 | proj | vector | src/a.ts:1 | rec: high | y/n:\n"
     "    Summary: a candidate\n"
     "<<<AI_CODESCAN_NOMINATION:END>>>"
@@ -29,9 +32,17 @@ def _make_run_dir(tmp_path: Path, *, candidates: int) -> Path:
     run_dir = tmp_path / "run"
     (run_dir / "inputs").mkdir(parents=True)
     (run_dir / "queue.jsonl").write_text(
-        "".join(f'{{"id": "A-{i}"}}\n' for i in range(candidates)),
+        "".join(
+            json.dumps({"id": f"A-{i}", "stream": "A", "file": f"src/{i}.ts"}) + "\n"
+            for i in range(candidates)
+        ),
         encoding="utf-8",
     )
+    queue = [
+        json.loads(line)
+        for line in (run_dir / "queue.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    write_candidate_batches(queue, batches_dir=run_dir / "nomination_batches")
     return run_dir
 
 
@@ -72,7 +83,7 @@ def test_transient_llm_failure_is_retried(tmp_path: Path) -> None:
         "cat - >/dev/null\n"
         f'printf x >> "{counter}"\n'
         f'if [[ "$(wc -c < "{counter}")" -lt 2 ]]; then exit 1; fi\n'
-        f"cat <<'BLOCK'\n{_BLOCK}\nBLOCK\n",
+        f"cat <<'BLOCK'\n{_BLOCK.replace('__CANDIDATE_ID__', 'A-0')}\nBLOCK\n",
         encoding="utf-8",
     )
     stub.chmod(0o755)
@@ -95,7 +106,7 @@ def test_persistent_llm_failure_leaves_loop_incomplete(tmp_path: Path) -> None:
 
     result = _run_loop(run_dir, stub)
     assert result.returncode != 0
-    assert "FAIL (llm error)" in result.stderr
+    assert "FAIL 1 missing" in result.stderr
     assert "incomplete" in result.stderr
     ids = _ID_LINE.findall((run_dir / "nominations.md").read_text(encoding="utf-8"))
     assert ids == []
@@ -115,7 +126,9 @@ def test_partial_queue_failure_retries_only_incomplete_item(tmp_path: Path) -> N
         f'printf \'%s\\n\' "$candidate" >> "{attempts}"\n'
         f'if [[ "$candidate" == "A-1" && ! -f "{tmp_path / "allow-second"}" ]]; '
         "then exit 1; fi\n"
-        f"cat <<'BLOCK'\n{_BLOCK}\nBLOCK\n",
+        "sed \"s/__CANDIDATE_ID__/$candidate/g\" <<'BLOCK'\n"
+        f"{_BLOCK}\n"
+        "BLOCK\n",
         encoding="utf-8",
     )
     stub.chmod(0o755)
@@ -128,7 +141,12 @@ def test_partial_queue_failure_retries_only_incomplete_item(tmp_path: Path) -> N
     (tmp_path / "allow-second").touch()
     second = _run_loop(run_dir, stub, retries="1")
     assert second.returncode == 0, second.stderr
-    assert attempts.read_text(encoding="utf-8").splitlines() == ["A-0", "A-1", "A-1"]
+    assert attempts.read_text(encoding="utf-8").splitlines() == [
+        "A-0",
+        "A-1",
+        "A-1",
+        "A-1",
+    ]
     ids = _ID_LINE.findall((run_dir / "nominations.md").read_text(encoding="utf-8"))
     assert sorted(ids) == ["N-001", "N-002"]
 

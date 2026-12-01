@@ -1,35 +1,30 @@
 # Nominator iteration
 
-You are filling out one nomination block. You will receive ONE candidate
-this iteration as a JSON blob in the "This iteration" section appended
-to this prompt. You must:
+You are filling out nomination blocks for one source-file batch. You will
+receive one to ten candidates in the "This iteration" section. You must:
 
 1. Decide which stream it belongs to (A: traced flow given; B: heuristic
    candidate; C: missing-model proposal).
-2. Print exactly one nomination block to stdout, between the sentinels
-   shown below. The harness picks the block out of your output and
-   appends it under the matching Stream header for you — you do **not**
-   need filesystem write permission, and you must not call Edit, Write,
-   or any other file-modifying tool.
+2. Print exactly one nomination block for every candidate ID.
+3. Keep the candidate order from the input batch.
+4. Do not omit low-confidence candidates. Use `rec: low` for them.
 
 ## Output protocol — sentinel-bracketed block on stdout
 
 Print exactly this on stdout, replacing the angle-bracket placeholders:
 
 ```
-<<<AI_CODESCAN_NOMINATION:STREAM=A|B|C>>>
+<<<AI_CODESCAN_NOMINATION:CANDIDATE=<candidate-id>:STREAM=A|B|C>>>
 - [ ] N-NNN | <project> | <vector> | <file>:<line> | rec: high|med|low | y/n: 
     Summary: <max 2 lines, plain English; no symbol IDs, no jargon>
     <structured fields specific to the stream>
 <<<AI_CODESCAN_NOMINATION:END>>>
 ```
 
-The opening sentinel records which stream this nomination belongs to.
-Pick exactly one of `A`, `B`, or `C`. Any prose before or after the
-sentinels is ignored; the harness only reads the bracketed block.
+The opening sentinel records the exact candidate ID and stream. Copy the
+candidate ID exactly. Pick one of `A`, `B`, or `C` for every candidate.
 
-You may write nothing else after the closing sentinel; one block per
-iteration.
+Print consecutive blocks only. Do not print explanations outside them.
 
 ## Stream-specific fields
 
