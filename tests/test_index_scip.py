@@ -10,6 +10,7 @@ from ai_codescan.index.scip import (
     IndexResult,
     ScipDependenciesUnavailableError,
     ScipWorkspace,
+    _node_tool_versions,
     build_scip_index,
     isolated_node_dependency_workspace,
 )
@@ -261,14 +262,149 @@ def test_isolated_node_dependency_install_disables_scripts(
         (workspace / "node_modules").mkdir()
 
     monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/npm")
+    monkeypatch.setattr(
+        "ai_codescan.index.scip._node_tool_versions",
+        lambda: {"node": "v22.12.0", "npm": "10.9.0"},
+    )
     monkeypatch.setattr("ai_codescan.index.scip.subprocess.run", fake_run)
 
     with isolated_node_dependency_workspace(source, cache_dir=tmp_path / "cache") as workspace:
         assert workspace != source
         assert (workspace / "node_modules").is_dir()
         assert not (source / "node_modules").exists()
+        first_workspace = workspace
 
-    assert installed_workspaces and not installed_workspaces[0].exists()
+    with isolated_node_dependency_workspace(source, cache_dir=tmp_path / "cache") as workspace:
+        assert workspace == first_workspace
+        assert (workspace / "node_modules").is_dir()
+
+    assert len(installed_workspaces) == 1
+    assert not installed_workspaces[0].exists()
+    assert first_workspace.exists()
+
+
+def test_node_dependency_versions_report_a_missing_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "ai_codescan.index.scip.subprocess.run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError("node")),
+    )
+
+    with pytest.raises(ScipDependenciesUnavailableError, match="node is unavailable"):
+        _node_tool_versions()
+
+
+def test_node_dependency_cache_invalidates_changed_lockfile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "package.json").write_text('{"name":"workspace"}\n', encoding="utf-8")
+    lockfile = source / "package-lock.json"
+    lockfile.write_text(
+        '{"name":"workspace","lockfileVersion":3,"packages":{}}\n',
+        encoding="utf-8",
+    )
+    installs = 0
+
+    def fake_run(_argv: list[str], *, cwd: Path, check: bool, capture_output: bool) -> None:
+        nonlocal installs
+        assert check and capture_output
+        installs += 1
+        (Path(cwd) / "node_modules").mkdir()
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/npm")
+    monkeypatch.setattr(
+        "ai_codescan.index.scip._node_tool_versions",
+        lambda: {"node": "v22.12.0", "npm": "10.9.0"},
+    )
+    monkeypatch.setattr("ai_codescan.index.scip.subprocess.run", fake_run)
+
+    with isolated_node_dependency_workspace(source, cache_dir=tmp_path / "cache"):
+        pass
+    lockfile.write_text(
+        '{"name":"workspace","lockfileVersion":3,"packages":{"x":{}}}\n',
+        encoding="utf-8",
+    )
+    with isolated_node_dependency_workspace(source, cache_dir=tmp_path / "cache"):
+        pass
+
+    assert installs == 2
+
+
+def test_node_dependency_cache_invalidates_changed_npm_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "package.json").write_text('{"name":"workspace"}\n', encoding="utf-8")
+    (source / "package-lock.json").write_text(
+        '{"name":"workspace","lockfileVersion":3,"packages":{}}\n',
+        encoding="utf-8",
+    )
+    installs = 0
+    versions = iter(("10.8.0", "10.9.0"))
+
+    def fake_run(_argv: list[str], *, cwd: Path, check: bool, capture_output: bool) -> None:
+        nonlocal installs
+        assert check and capture_output
+        installs += 1
+        (Path(cwd) / "node_modules").mkdir()
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/npm")
+    monkeypatch.setattr(
+        "ai_codescan.index.scip._node_tool_versions",
+        lambda: {"node": "v22.12.0", "npm": next(versions)},
+    )
+    monkeypatch.setattr("ai_codescan.index.scip.subprocess.run", fake_run)
+
+    with isolated_node_dependency_workspace(source, cache_dir=tmp_path / "cache"):
+        pass
+    with isolated_node_dependency_workspace(source, cache_dir=tmp_path / "cache"):
+        pass
+
+    assert installs == 2
+
+
+def test_node_dependency_cache_rebuilds_an_incomplete_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "package.json").write_text('{"name":"workspace"}\n', encoding="utf-8")
+    (source / "package-lock.json").write_text(
+        '{"name":"workspace","lockfileVersion":3,"packages":{}}\n',
+        encoding="utf-8",
+    )
+    installs = 0
+
+    def fake_run(_argv: list[str], *, cwd: Path, check: bool, capture_output: bool) -> None:
+        nonlocal installs
+        assert check and capture_output
+        installs += 1
+        (Path(cwd) / "node_modules").mkdir()
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/npm")
+    monkeypatch.setattr(
+        "ai_codescan.index.scip._node_tool_versions",
+        lambda: {"node": "v22.12.0", "npm": "10.9.0"},
+    )
+    monkeypatch.setattr("ai_codescan.index.scip.subprocess.run", fake_run)
+
+    with isolated_node_dependency_workspace(
+        source,
+        cache_dir=tmp_path / "cache",
+    ) as workspace:
+        marker = workspace.parent / "complete.json"
+    marker.unlink()
+    with isolated_node_dependency_workspace(source, cache_dir=tmp_path / "cache"):
+        pass
+
+    assert installs == 2
 
 
 @pytest.mark.integration

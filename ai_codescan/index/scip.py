@@ -12,7 +12,10 @@ raises ``RuntimeError`` and the caller treats SCIP as unavailable.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import platform
 import shutil
 import stat
 import subprocess
@@ -25,7 +28,7 @@ from pathlib import Path
 from google.protobuf.message import DecodeError
 
 from ai_codescan.artifact_id import normalize_artifact_id
-from ai_codescan.manifest import IGNORED_SOURCE_DIRS
+from ai_codescan.manifest import IGNORED_SOURCE_DIRS, build_manifest
 from ai_codescan.third_party import scip_pb2
 
 
@@ -56,6 +59,9 @@ class ScipWorkspace:
     dependency_root: Path | None
 
 
+_NODE_DEPENDENCY_CACHE_VERSION = 1
+
+
 def _process_output(value: str | bytes | None) -> str:
     if value is None:
         return ""
@@ -70,6 +76,81 @@ def _run_indexer(argv: list[str], *, cwd: Path, indexer: str) -> None:
     except subprocess.CalledProcessError as exc:
         detail = _process_output(exc.stderr) or _process_output(exc.stdout) or "no output"
         raise RuntimeError(f"{indexer} failed in {cwd}: {detail[-4000:]}") from exc
+
+
+def _node_tool_versions() -> dict[str, str]:
+    versions: dict[str, str] = {}
+    for tool in ("node", "npm"):
+        try:
+            result = subprocess.run(  # noqa: S603 - fixed version commands
+                [tool, "--version"],  # noqa: S607 - resolved through the trusted host PATH
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            detail = _process_output(exc.stderr) or _process_output(exc.stdout) or "no output"
+            raise ScipDependenciesUnavailableError(
+                f"{tool} --version failed while preparing SCIP dependencies: {detail}"
+            ) from exc
+        except OSError as exc:
+            raise ScipDependenciesUnavailableError(
+                f"{tool} is unavailable while preparing SCIP dependencies: {exc}"
+            ) from exc
+        version = result.stdout.strip()
+        if not version:
+            raise ScipDependenciesUnavailableError(
+                f"{tool} --version returned no output while preparing SCIP dependencies"
+            )
+        versions[tool] = version
+    return versions
+
+
+def _node_dependency_fingerprint(source_root: Path) -> tuple[str, dict[str, str]]:
+    versions = _node_tool_versions()
+    files = [(entry.path, entry.sha256, entry.size) for entry in build_manifest(source_root)]
+    payload = json.dumps(
+        {
+            "files": files,
+            "machine": platform.machine(),
+            "platform": platform.system(),
+            "python_os": os.name,
+            "tools": versions,
+            "version": _NODE_DEPENDENCY_CACHE_VERSION,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest(), versions
+
+
+def _node_dependency_cache_is_complete(entry: Path, fingerprint: str) -> bool:
+    marker_path = entry / "complete.json"
+    workspace = entry / "source"
+    if not workspace.is_dir() or not (workspace / "node_modules").is_dir():
+        return False
+    try:
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return marker == {
+        "fingerprint": fingerprint,
+        "version": _NODE_DEPENDENCY_CACHE_VERSION,
+    }
+
+
+def _write_node_dependency_marker(entry: Path, fingerprint: str) -> None:
+    (entry / "complete.json").write_text(
+        json.dumps(
+            {
+                "fingerprint": fingerprint,
+                "version": _NODE_DEPENDENCY_CACHE_VERSION,
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
 
 def _project_ancestors(base_path: Path) -> tuple[Path, ...]:
@@ -137,14 +218,18 @@ def isolated_node_dependency_workspace(
         raise ScipDependenciesUnavailableError(
             "npm is not on PATH, so SCIP cannot install locked Node dependencies"
         )
-    workspace_parent = cache_dir / "scip"
+    fingerprint, _versions = _node_dependency_fingerprint(source_root)
+    workspace_parent = cache_dir / "scip" / "node-dependencies"
     workspace_parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix="scip-node-dependencies-",
-        dir=workspace_parent,
-        ignore_cleanup_errors=True,
-    ) as temp_dir:
-        workspace = Path(temp_dir) / "source"
+    cache_entry = workspace_parent / fingerprint
+    if _node_dependency_cache_is_complete(cache_entry, fingerprint):
+        yield cache_entry / "source"
+        return
+    if cache_entry.exists():
+        shutil.rmtree(cache_entry)
+    temporary = Path(tempfile.mkdtemp(prefix=".pending-", dir=workspace_parent))
+    try:
+        workspace = temporary / "source"
         shutil.copytree(
             source_root,
             workspace,
@@ -156,7 +241,16 @@ def isolated_node_dependency_workspace(
             cwd=workspace,
             indexer="npm ci",
         )
-        yield workspace
+        _write_node_dependency_marker(temporary, fingerprint)
+        try:
+            os.rename(temporary, cache_entry)
+        except OSError:
+            if not _node_dependency_cache_is_complete(cache_entry, fingerprint):
+                raise
+        yield cache_entry / "source"
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary)
 
 
 def _build_scip_typescript(
