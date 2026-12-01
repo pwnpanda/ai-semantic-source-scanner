@@ -35,6 +35,13 @@ from ai_codescan.index.scip import (
 )
 from ai_codescan.ingest.sarif import ingest_sarif
 from ai_codescan.manifest import IGNORED_SOURCE_DIRS
+from ai_codescan.prep_project_cache import (
+    ProjectPrepArtifacts,
+    build_prep_implementation_fingerprint,
+    build_project_prep_fingerprint,
+    load_project_prep_artifacts,
+    publish_project_prep_artifacts,
+)
 from ai_codescan.repo_lock import repo_scan_lock
 from ai_codescan.repo_md import render_repo_md
 from ai_codescan.sidecars import emit_sidecars
@@ -118,6 +125,14 @@ _SOURCE_INDEX_TABLES = (
 )
 
 _PREP_INCOMPLETE_MARKER = ".prep-incomplete"
+
+
+@dataclass(frozen=True, slots=True)
+class _ProjectIndexPlan:
+    project: Project
+    jobs: list[AstJob]
+    artifact_id: str
+    fingerprint: str
 
 
 def _has_skipped_part(path: Path, *, base: Path, skipped: frozenset[str]) -> bool:
@@ -662,6 +677,70 @@ def _mark_prep_started(repo_dir: Path) -> bool:
     return was_incomplete
 
 
+def _project_index_plans(
+    snapshot_root: Path,
+    projects: list[Project],
+) -> list[_ProjectIndexPlan]:
+    implementation = build_prep_implementation_fingerprint()
+    indexed_ast_files: set[tuple[str, Path]] = set()
+    plans: list[_ProjectIndexPlan] = []
+    for project in projects:
+        jobs = _deduplicate_ast_jobs(
+            _ast_jobs_for_project(snapshot_root, project),
+            indexed_ast_files,
+        )
+        plans.append(
+            _ProjectIndexPlan(
+                project=project,
+                jobs=jobs,
+                artifact_id=project_artifact_id(project.name, project.base_path),
+                fingerprint=build_project_prep_fingerprint(
+                    snapshot_root,
+                    project,
+                    jobs,
+                    implementation_fingerprint=implementation,
+                ),
+            )
+        )
+    return plans
+
+
+def _records_for_jobs(jobs: list[AstJob]) -> list[dict]:
+    return list(run_jobs(jobs)) if jobs else []
+
+
+def _scip_lookup_for_jobs(jobs: list[AstJob], scip_lookup: dict) -> dict:
+    owned_files = {path.resolve().as_posix() for job in jobs for path in job.files}
+    return {
+        key: symbol
+        for key, symbol in scip_lookup.items()
+        if Path(str(key[0])).resolve().as_posix() in owned_files
+    }
+
+
+def _ingest_project_records(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    project: Project,
+    records: list[dict],
+    scip_lookup: dict,
+    snapshot_root: Path,
+) -> None:
+    files = [record for record in records if record.get("type") == "file"]
+    symbols = [record for record in records if record.get("type") == "symbol"]
+    xrefs = [record for record in records if record.get("type") == "xref"]
+    duckdb_ingest(
+        conn,
+        files=files,
+        symbols=symbols,
+        xrefs=xrefs,
+        scip_lookup=scip_lookup,
+        project_id=project.name,
+        snapshot_root=snapshot_root,
+    )
+    ingest_entrypoints(conn, detect_entrypoints(xrefs=xrefs, symbols=symbols))
+
+
 def _index_projects(
     conn: duckdb.DuckDBPyConnection,
     *,
@@ -677,27 +756,66 @@ def _index_projects(
         )
         if not jobs:
             continue
-        files: list[dict] = []
-        symbols: list[dict] = []
-        xrefs: list[dict] = []
-        for record in run_jobs(jobs):
-            record_type = record["type"]
-            if record_type == "file":
-                files.append(record)
-            elif record_type == "symbol":
-                symbols.append(record)
-            elif record_type == "xref":
-                xrefs.append(record)
-        duckdb_ingest(
+        _ingest_project_records(
             conn,
-            files=files,
-            symbols=symbols,
-            xrefs=xrefs,
+            project=project,
+            records=_records_for_jobs(jobs),
             scip_lookup=scip_lookup,
-            project_id=project.name,
             snapshot_root=snapshot_root,
         )
-        ingest_entrypoints(conn, detect_entrypoints(xrefs=xrefs, symbols=symbols))
+
+
+def _index_projects_with_cache(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    snapshot_root: Path,
+    projects: list[Project],
+    repo_dir: Path,
+    dependency_root: Path,
+) -> bool:
+    plans = _project_index_plans(snapshot_root, projects)
+    cached: dict[str, ProjectPrepArtifacts] = {}
+    for plan in plans:
+        artifacts = load_project_prep_artifacts(
+            repo_dir,
+            project_id=plan.artifact_id,
+            fingerprint=plan.fingerprint,
+            snapshot_root=snapshot_root,
+        )
+        if artifacts is not None:
+            cached[plan.artifact_id] = artifacts
+            log.info("reusing prep artifacts for %s", plan.project.name)
+
+    pending = [plan for plan in plans if plan.artifact_id not in cached]
+    scip_lookup, had_gaps = _build_scip_lookup(
+        snapshot_root,
+        [plan.project for plan in pending],
+        repo_dir,
+        dependency_root,
+    )
+    for plan in plans:
+        artifacts = cached.get(plan.artifact_id)
+        if artifacts is None:
+            artifacts = ProjectPrepArtifacts(
+                records=_records_for_jobs(plan.jobs),
+                scip_lookup=_scip_lookup_for_jobs(plan.jobs, scip_lookup),
+            )
+            if not had_gaps:
+                publish_project_prep_artifacts(
+                    repo_dir,
+                    project_id=plan.artifact_id,
+                    fingerprint=plan.fingerprint,
+                    snapshot_root=snapshot_root,
+                    artifacts=artifacts,
+                )
+        _ingest_project_records(
+            conn,
+            project=plan.project,
+            records=artifacts.records,
+            scip_lookup=artifacts.scip_lookup,
+            snapshot_root=snapshot_root,
+        )
+    return had_gaps
 
 
 def _entrypoints_from_index(conn: duckdb.DuckDBPyConnection) -> list[Entrypoint]:
@@ -776,17 +894,12 @@ def _rebuild_source_index(  # noqa: PLR0913 - one positional arg; scan context i
     dependency_root: Path,
 ) -> bool:
     _clear_source_index(conn)
-    scip_lookup, had_gaps = _build_scip_lookup(
-        snapshot_root,
-        projects,
-        repo_dir,
-        dependency_root,
-    )
-    _index_projects(
+    had_gaps = _index_projects_with_cache(
         conn,
         snapshot_root=snapshot_root,
         projects=projects,
-        scip_lookup=scip_lookup,
+        repo_dir=repo_dir,
+        dependency_root=dependency_root,
     )
     if engine in {"codeql", "hybrid"}:
         had_gaps = (

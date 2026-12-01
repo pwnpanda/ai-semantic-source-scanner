@@ -35,6 +35,24 @@ def _write_node_target(target: Path, source: str) -> None:
     (target / "app.js").write_text(source, encoding="utf-8")
 
 
+def _write_node_monorepo(target: Path) -> None:
+    for name in ("a", "b"):
+        project = target / "apps" / name
+        project.mkdir(parents=True)
+        (project / "package.json").write_text(
+            json.dumps({"name": name}) + "\n",
+            encoding="utf-8",
+        )
+        (project / "app.js").write_text(
+            f"export const value = '{name}';\n",
+            encoding="utf-8",
+        )
+    (target / "package-lock.json").write_text(
+        '{"lockfileVersion":3,"packages":{}}\n',
+        encoding="utf-8",
+    )
+
+
 def _ast_file_records(jobs: Iterable[AstJob]) -> Iterator[dict[str, object]]:
     for job in jobs:
         for path in job.files:
@@ -452,6 +470,101 @@ def test_bug_class_change_records_the_new_prep_generation(
         )
     finally:
         conn.close()
+
+
+def test_prep_reuses_unchanged_subproject_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "target"
+    _write_node_monorepo(target)
+    indexed_projects: list[str] = []
+
+    def record_ast(jobs: Iterable[AstJob]) -> Iterator[dict[str, object]]:
+        for job in jobs:
+            indexed_projects.append(job.project_root.name)
+            for path in job.files:
+                yield {
+                    "type": "file",
+                    "file": path.as_posix(),
+                    "lang": job.kind,
+                    "lineCount": 1,
+                }
+
+    monkeypatch.setattr("ai_codescan.prep._build_scip_lookup", lambda *_args: ({}, False))
+    monkeypatch.setattr("ai_codescan.prep.run_jobs", record_ast)
+
+    _first, db_path = run_prep(
+        target,
+        cache_root=tmp_path / "cache",
+        engine="none",
+        bug_classes=[],
+        quiet=True,
+    )
+    assert sorted(indexed_projects) == ["a", "b"]
+
+    indexed_projects.clear()
+    (target / "apps" / "a" / "app.js").write_text(
+        "export const value = 'changed';\n",
+        encoding="utf-8",
+    )
+    second, _db_path = run_prep(
+        target,
+        cache_root=tmp_path / "cache",
+        engine="none",
+        bug_classes=[],
+        quiet=True,
+    )
+
+    assert second.index_reused is False
+    assert indexed_projects == ["a"]
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        assert conn.execute(
+            "SELECT project_id, COUNT(*) FROM files GROUP BY project_id ORDER BY project_id"
+        ).fetchall() == [("a", 1), ("b", 1)]
+    finally:
+        conn.close()
+
+
+def test_shared_parent_input_invalidates_each_subproject(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "target"
+    _write_node_monorepo(target)
+    indexed_projects: list[str] = []
+
+    def record_ast(jobs: Iterable[AstJob]) -> Iterator[dict[str, object]]:
+        for job in jobs:
+            indexed_projects.append(job.project_root.name)
+            for path in job.files:
+                yield {"type": "file", "file": path.as_posix(), "lang": job.kind}
+
+    monkeypatch.setattr("ai_codescan.prep._build_scip_lookup", lambda *_args: ({}, False))
+    monkeypatch.setattr("ai_codescan.prep.run_jobs", record_ast)
+    run_prep(
+        target,
+        cache_root=tmp_path / "cache",
+        engine="none",
+        bug_classes=[],
+        quiet=True,
+    )
+
+    indexed_projects.clear()
+    (target / "package-lock.json").write_text(
+        '{"lockfileVersion":3,"packages":{"shared":{}}}\n',
+        encoding="utf-8",
+    )
+    run_prep(
+        target,
+        cache_root=tmp_path / "cache",
+        engine="none",
+        bug_classes=[],
+        quiet=True,
+    )
+
+    assert sorted(indexed_projects) == ["a", "b"]
 
 
 def test_rule_fingerprint_change_removes_old_flow_but_preserves_review(
