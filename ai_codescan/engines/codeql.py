@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import shutil
@@ -12,6 +14,7 @@ from pathlib import Path
 import yaml
 
 from ai_codescan.artifact_id import normalize_artifact_id
+from ai_codescan.manifest import build_manifest
 
 log = logging.getLogger(__name__)
 
@@ -77,6 +80,8 @@ _CODEQL_AUTOBUILD_LANGS: frozenset[str] = frozenset({"swift"})
 QUERY_SUITE = _QUERY_SUITES["javascript"]
 """Default JavaScript suite — kept as a public alias for back-compat."""
 
+_DATABASE_CACHE_VERSION = 1
+
 
 def _ensure_codeql_on_path() -> None:
     if shutil.which("codeql") is None:
@@ -90,6 +95,82 @@ def _run_codeql_command(cmd: list[str], *, env: dict[str, str] | None = None) ->
         stderr = exc.stderr.decode("utf-8", errors="replace") if exc.stderr else ""
         detail = stderr.strip() or "no stderr"
         raise RuntimeError(f"codeql command failed with exit {exc.returncode}: {detail}") from exc
+
+
+def _codeql_version() -> str:
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed CodeQL version command
+            ["codeql", "version", "--format=json"],  # noqa: S607
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr.strip() if isinstance(exc.stderr, str) else ""
+        detail = stderr or "no stderr"
+        raise RuntimeError(f"codeql version failed with exit {exc.returncode}: {detail}") from exc
+    output = result.stdout.strip()
+    if not output:
+        raise RuntimeError("codeql version returned no output")
+    return output
+
+
+def _database_build_mode(language: str) -> str:
+    if language in _CODEQL_BUILD_MODE_LANGS:
+        return "none"
+    if language in _CODEQL_AUTOBUILD_LANGS:
+        return "autobuild"
+    return "default"
+
+
+def _database_fingerprint(
+    project_root: Path,
+    *,
+    language: str,
+    allow_minified: bool,
+) -> str:
+    files = [(entry.path, entry.sha256, entry.size) for entry in build_manifest(project_root)]
+    payload = json.dumps(
+        {
+            "allow_minified": allow_minified and language == "javascript",
+            "build_mode": _database_build_mode(language),
+            "codeql_version": _codeql_version(),
+            "files": files,
+            "language": _CODEQL_LANGUAGE_FLAG[language],
+            "version": _DATABASE_CACHE_VERSION,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _read_database_fingerprint(metadata_path: Path) -> str | None:
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(metadata, dict) or metadata.get("version") != _DATABASE_CACHE_VERSION:
+        return None
+    fingerprint = metadata.get("fingerprint")
+    return fingerprint if isinstance(fingerprint, str) else None
+
+
+def _write_database_fingerprint(metadata_path: Path, fingerprint: str) -> None:
+    temporary = metadata_path.with_suffix(metadata_path.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(
+            {"fingerprint": fingerprint, "version": _DATABASE_CACHE_VERSION},
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(metadata_path)
+
+
+def _database_is_complete(db_path: Path) -> bool:
+    return db_path.is_dir() and (db_path / "codeql-database.yml").is_file()
 
 
 def ensure_query_pack(language: str) -> None:
@@ -166,8 +247,18 @@ def build_database(
         raise ValueError(f"unsupported codeql language: {language!r}")
     project_id = normalize_artifact_id(project_id)
     db_path = cache_dir / "codeql" / f"{project_id}.db"
+    metadata_path = cache_dir / "codeql" / f"{project_id}.db.aics.json"
+    fingerprint = _database_fingerprint(
+        project_root,
+        language=language,
+        allow_minified=allow_minified,
+    )
+    if _database_is_complete(db_path) and _read_database_fingerprint(metadata_path) == fingerprint:
+        log.info("reusing CodeQL database for %s", project_id)
+        return db_path
     if db_path.exists():
         shutil.rmtree(db_path)
+    metadata_path.unlink(missing_ok=True)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     if allow_minified and language == "javascript":
@@ -192,6 +283,9 @@ def build_database(
     # S603/S607: argv list with literal "codeql" on PATH; all arguments are
     # constructed locally (no shell) and the inputs are validated paths.
     _run_codeql_command(cmd, env=env)  # noqa: S607
+    if not _database_is_complete(db_path):
+        raise RuntimeError(f"codeql database create did not complete: {db_path}")
+    _write_database_fingerprint(metadata_path, fingerprint)
     return db_path
 
 
