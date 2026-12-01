@@ -23,6 +23,7 @@ from ai_codescan.lineage import (
     reset_candidate_lineage,
 )
 from ai_codescan.llm import LLMConfig, build_argv, is_available
+from ai_codescan.nomination_batches import write_candidate_batches
 from ai_codescan.review_cache import build_llm_context_fingerprint
 from ai_codescan.runs.state import RunState, save
 from ai_codescan.scoring import (
@@ -256,6 +257,7 @@ def _stage_inputs(
 
     queue_path = state.run_dir / "queue.jsonl"
     bundles_dir = state.run_dir / "bundles"
+    enriched_queue: list[dict[str, Any]] = []
     with queue_path.open("w", encoding="utf-8") as f:
         for q in queue:
             bundle = build_evidence_bundle(
@@ -269,7 +271,12 @@ def _stage_inputs(
                 "bundle_json": str(bundle_json),
                 "bundle_md": str(bundle_md),
             }
+            enriched_queue.append(enriched)
             f.write(json.dumps(enriched) + "\n")
+    write_candidate_batches(
+        enriched_queue,
+        batches_dir=state.run_dir / "nomination_batches",
+    )
 
 
 def _empty_nominations_md() -> str:
@@ -341,6 +348,11 @@ def _reset_nomination_attempt_if_needed(
         for marker in done_dir.iterdir():
             if marker.is_file() or marker.is_symlink():
                 marker.unlink(missing_ok=True)
+    items_dir = state.run_dir / "nomination_items"
+    if items_dir.is_dir():
+        for item in items_dir.iterdir():
+            if item.is_file() or item.is_symlink():
+                item.unlink(missing_ok=True)
     nominations_path.write_text(_empty_nominations_md(), encoding="utf-8")
     context_path.write_text(context_fingerprint + "\n", encoding="utf-8")
 
@@ -447,6 +459,7 @@ def run_nominator(
     env["AI_CODESCAN_TARGET_BUG_CLASSES"] = ",".join(c.name for c in bug_classes)
     env["AI_CODESCAN_LLM_CMD"] = str(cmd_script)
     env["AI_CODESCAN_SOURCE_ROOT"] = str(repo_dir / "source")
+    env["AI_CODESCAN_PYTHON"] = sys.executable
     env["CLAUDE_NO_AUTO_REGISTER"] = "1"
 
     subprocess.run(  # noqa: S603 - argv-only, no shell; bash is on PATH
