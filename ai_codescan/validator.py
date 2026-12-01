@@ -242,6 +242,7 @@ def run_validator(  # noqa: PLR0912, PLR0915 - orchestrator inherently combines 
             effective,
             source_root=repo_dir / "source",
         )
+        env["AI_CODESCAN_MODEL_CACHE_DIR"] = str(repo_dir / "model_cache")
         env["AI_CODESCAN_PYTHON"] = sys.executable
         env["CLAUDE_NO_AUTO_REGISTER"] = "1"
         # Stage validation hints per finding so the skill can read them.

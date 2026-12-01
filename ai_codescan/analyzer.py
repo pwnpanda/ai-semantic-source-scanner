@@ -315,6 +315,7 @@ def run_analyzer(
         effective,
         source_root=repo_dir / "source",
     )
+    env["AI_CODESCAN_MODEL_CACHE_DIR"] = str(repo_dir / "model_cache")
     env["AI_CODESCAN_PYTHON"] = sys.executable
     env["CLAUDE_NO_AUTO_REGISTER"] = "1"
 

@@ -12,7 +12,9 @@ FINDINGS_DIR="$RUN_DIR/findings"
 SOURCE_ROOT="${AI_CODESCAN_SOURCE_ROOT:-$RUN_DIR/../../source}"
 REPO_MD="$RUN_DIR/inputs/repo.md"
 AICS_LLM_CONTEXT="${AI_CODESCAN_LLM_CONTEXT:-}"
-export AICS_LLM_CONTEXT
+AICS_MODEL_CACHE_DIR="${AI_CODESCAN_MODEL_CACHE_DIR:-}"
+AICS_TRANSIENT_ROOT="$RUN_DIR"
+export AICS_LLM_CONTEXT AICS_MODEL_CACHE_DIR AICS_TRANSIENT_ROOT
 WORKER_INDEX="${AI_CODESCAN_WORKER_INDEX:-0}"
 WORKER_COUNT="${AI_CODESCAN_WORKER_COUNT:-1}"
 RETRY_STATE="${AI_CODESCAN_RETRY_STATE:-$RUN_DIR/.llm-retry-gate}"
@@ -151,7 +153,10 @@ for finding in "$FINDINGS_DIR"/*.md; do
 	printf '[validate] %d/%d %s … ' "$idx" "$total" "$finding_id" >&2
 	iter_log="$RUN_DIR/.done-validate/${finding_id}.stdout"
 	start_ts=$(date +%s)
-	if ! render_prompt "$finding" "$slice_file" "$hints_path" "$TARGET_LANG" |
+	cache_hit=0
+	if aics_model_cache_restore validation "$item_fingerprint" "$iter_log"; then
+		cache_hit=1
+	elif ! render_prompt "$finding" "$slice_file" "$hints_path" "$TARGET_LANG" |
 		aics_invoke_llm >"$iter_log"; then
 		echo "FAIL (llm error)" >&2
 		failures=$((failures + 1))
@@ -163,6 +168,9 @@ for finding in "$FINDINGS_DIR"/*.md; do
 		echo "FAIL no PoC block (${elapsed}s)" >&2
 		failures=$((failures + 1))
 		continue
+	fi
+	if [[ "$cache_hit" -eq 0 ]]; then
+		aics_model_cache_publish validation "$item_fingerprint" "$iter_log"
 	fi
 	echo "ok → $(basename "$poc_path") (${elapsed}s)" >&2
 	printf '%s\n' "$item_fingerprint" >"$done_marker"
