@@ -97,6 +97,40 @@ def test_analyzer_marker_binds_model_and_evidence(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not on PATH")
+def test_analyzer_reuses_an_exact_completion_in_a_new_run(tmp_path: Path) -> None:
+    attempts = tmp_path / "analyzer-attempts"
+    stub = tmp_path / "analyzer.sh"
+    cache_dir = tmp_path / "model-cache"
+    _write_analyzer_stub(stub, attempts)
+
+    for name in ("first-run", "second-run"):
+        run_dir = tmp_path / name
+        (run_dir / "bundles").mkdir(parents=True)
+        (run_dir / "findings_queue.md").write_text(
+            "- [ ] N-001 | api | authz | source.kt:1 | rec: high | y/n: y\n",
+            encoding="utf-8",
+        )
+        (run_dir / "bundles" / "N-001.json").write_text(
+            '{"evidence":"same"}\n',
+            encoding="utf-8",
+        )
+        result = _run_loop(
+            "deep_analyzer",
+            env={
+                "AI_CODESCAN_RUN_DIR": str(run_dir),
+                "AI_CODESCAN_SKILL_DIR": str(SKILLS_ROOT / "deep_analyzer"),
+                "AI_CODESCAN_LLM_CMD": str(stub),
+                "AI_CODESCAN_LLM_CONTEXT": "codex:gpt:source-v1",
+                "AI_CODESCAN_MODEL_CACHE_DIR": str(cache_dir),
+            },
+        )
+        assert result.returncode == 0, result.stderr
+        assert (run_dir / "findings" / "F-001.md").is_file()
+
+    assert attempts.read_text(encoding="utf-8").splitlines() == ["codex:gpt:source-v1"]
+
+
 def _write_validator_stub(path: Path, attempts: Path) -> None:
     path.write_text(
         "#!/usr/bin/env bash\n"
@@ -144,6 +178,37 @@ def test_validator_marker_binds_model_and_finding(tmp_path: Path) -> None:
         "codex:gpt-5.6:source-v1",
         "codex:gpt-5.6:source-v1",
     ]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not on PATH")
+def test_validator_reuses_an_exact_completion_in_a_new_run(tmp_path: Path) -> None:
+    attempts = tmp_path / "validator-attempts"
+    stub = tmp_path / "validator.sh"
+    cache_dir = tmp_path / "model-cache"
+    _write_validator_stub(stub, attempts)
+
+    for name in ("first-run", "second-run"):
+        run_dir = tmp_path / name
+        findings_dir = run_dir / "findings"
+        findings_dir.mkdir(parents=True)
+        (findings_dir / "F-001.md").write_text(
+            "status: unverified\ntitle: same\n",
+            encoding="utf-8",
+        )
+        result = _run_loop(
+            "validator",
+            env={
+                "AI_CODESCAN_RUN_DIR": str(run_dir),
+                "AI_CODESCAN_SKILL_DIR": str(SKILLS_ROOT / "validator"),
+                "AI_CODESCAN_LLM_CMD": str(stub),
+                "AI_CODESCAN_LLM_CONTEXT": "codex:gpt:source-v1",
+                "AI_CODESCAN_MODEL_CACHE_DIR": str(cache_dir),
+            },
+        )
+        assert result.returncode == 0, result.stderr
+        assert (run_dir / "sandbox" / "F-001" / "poc.py").is_file()
+
+    assert attempts.read_text(encoding="utf-8").splitlines() == ["codex:gpt:source-v1"]
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not on PATH")

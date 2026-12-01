@@ -12,7 +12,9 @@ PYTHON_BIN="${AI_CODESCAN_PYTHON:-python3}"
 PROMPT="$SKILL_DIR/prompts/analyzer.md"
 SOURCE_ROOT="${AI_CODESCAN_SOURCE_ROOT:-$RUN_DIR/../../source}"
 AICS_LLM_CONTEXT="${AI_CODESCAN_LLM_CONTEXT:-}"
-export AICS_LLM_CONTEXT
+AICS_MODEL_CACHE_DIR="${AI_CODESCAN_MODEL_CACHE_DIR:-}"
+AICS_TRANSIENT_ROOT="$RUN_DIR"
+export AICS_LLM_CONTEXT AICS_MODEL_CACHE_DIR AICS_TRANSIENT_ROOT
 WORKER_INDEX="${AI_CODESCAN_WORKER_INDEX:-0}"
 WORKER_COUNT="${AI_CODESCAN_WORKER_COUNT:-1}"
 RETRY_STATE="${AI_CODESCAN_RETRY_STATE:-$RUN_DIR/.llm-retry-gate}"
@@ -131,7 +133,10 @@ while IFS= read -r line; do
 	printf '[analyze] %d/%d %s … ' "$idx" "$total" "$nom_id" >&2
 	iter_log="$RUN_DIR/.done-analyze/${nom_id}.stdout"
 	start_ts=$(date +%s)
-	if ! render_prompt "$line" "$evidence_file" "$finding_id" | aics_invoke_llm >"$iter_log"; then
+	cache_hit=0
+	if aics_model_cache_restore analysis "$item_fingerprint" "$iter_log"; then
+		cache_hit=1
+	elif ! render_prompt "$line" "$evidence_file" "$finding_id" | aics_invoke_llm >"$iter_log"; then
 		echo "FAIL (llm error)" >&2
 		failures=$((failures + 1))
 		continue
@@ -141,6 +146,9 @@ while IFS= read -r line; do
 		echo "FAIL no block (${elapsed}s)" >&2
 		failures=$((failures + 1))
 		continue
+	fi
+	if [[ "$cache_hit" -eq 0 ]]; then
+		aics_model_cache_publish analysis "$item_fingerprint" "$iter_log"
 	fi
 	status=$(grep -E '^status:' "$finding_path" | head -1 | awk '{print $2}')
 	elapsed=$(($(date +%s) - start_ts))

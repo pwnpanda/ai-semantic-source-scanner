@@ -51,6 +51,7 @@ def _run_loop(
     stub: Path,
     *,
     retries: str = "3",
+    model_cache_dir: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = {
         "PATH": "/usr/bin:/bin:/usr/local/bin",
@@ -61,6 +62,8 @@ def _run_loop(
         "AI_CODESCAN_LLM_RETRY_DELAY": "0",
         "AI_CODESCAN_LLM_RETRIES": retries,
     }
+    if model_cache_dir is not None:
+        env["AI_CODESCAN_MODEL_CACHE_DIR"] = str(model_cache_dir)
     return subprocess.run(
         ["bash", str(LOOP_SH)],
         env=env,
@@ -149,6 +152,30 @@ def test_partial_queue_failure_retries_only_incomplete_item(tmp_path: Path) -> N
     ]
     ids = _ID_LINE.findall((run_dir / "nominations.md").read_text(encoding="utf-8"))
     assert sorted(ids) == ["N-001", "N-002"]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not on PATH")
+def test_nomination_reuses_an_exact_completion_in_a_new_run(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "model-cache"
+    attempts = tmp_path / "attempts"
+    stub = tmp_path / "llm.sh"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "cat - >/dev/null\n"
+        f'printf x >> "{attempts}"\n'
+        f"cat <<'BLOCK'\n{_BLOCK.replace('__CANDIDATE_ID__', 'A-0')}\nBLOCK\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+    for name in ("first", "second"):
+        run_dir = _make_run_dir(tmp_path / name, candidates=1)
+        result = _run_loop(run_dir, stub, model_cache_dir=cache_dir)
+        assert result.returncode == 0, result.stderr
+        ids = _ID_LINE.findall((run_dir / "nominations.md").read_text(encoding="utf-8"))
+        assert ids == ["N-001"]
+
+    assert attempts.read_text(encoding="utf-8") == "x"
 
 
 ALL_LOOPS = sorted(

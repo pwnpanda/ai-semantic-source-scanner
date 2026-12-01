@@ -19,7 +19,13 @@ PARSE_RETRIES="${AI_CODESCAN_NOMINATION_PARSE_RETRIES:-2}"
 WORKER_INDEX="${AI_CODESCAN_WORKER_INDEX:-0}"
 WORKER_COUNT="${AI_CODESCAN_WORKER_COUNT:-1}"
 RETRY_STATE="${AI_CODESCAN_RETRY_STATE:-$RUN_DIR/.llm-retry-gate}"
+AICS_LLM_CONTEXT="${AI_CODESCAN_LLM_CONTEXT:-}"
+AICS_MODEL_CACHE_DIR="${AI_CODESCAN_MODEL_CACHE_DIR:-}"
+AICS_TRANSIENT_ROOT="$RUN_DIR"
+export AICS_LLM_CONTEXT AICS_MODEL_CACHE_DIR AICS_TRANSIENT_ROOT
 export LLM_CMD PYTHON_BIN RETRY_STATE
+# shellcheck source=/dev/null
+source "$(dirname "$SKILL_DIR")/item_cache.sh"
 # shellcheck source=/dev/null
 source "$(dirname "$SKILL_DIR")/llm_retry.sh"
 
@@ -106,12 +112,24 @@ for batch_file in "$BATCH_DIR"/batch-*.json; do
 	start_ts=$(date +%s)
 	for parse_attempt in $(seq 1 "$PARSE_RETRIES"); do
 		iter_log="$DONE_DIR/${batch_name}.attempt-${parse_attempt}.stdout"
-		if render_prompt "$pending_file" | aics_invoke_llm >"$iter_log"; then
-			if ! ingest_output "$iter_log" "$pending_file" >/dev/null; then
-				echo "invalid batch response; retrying missing candidates" >&2
+		item_fingerprint="$(
+			aics_item_fingerprint \
+				"$batch_name" "$PROMPT" "$pending_file" "$REPO_MD" "$ENTRY_MD"
+		)"
+		cache_hit=0
+		if aics_model_cache_restore nomination "$item_fingerprint" "$iter_log"; then
+			cache_hit=1
+		elif ! render_prompt "$pending_file" | aics_invoke_llm >"$iter_log"; then
+			echo "model call failed; retrying missing candidates" >&2
+			remaining="$(pending_count "$batch_file" "$pending_file")"
+			continue
+		fi
+		if ingest_output "$iter_log" "$pending_file" >/dev/null; then
+			if [[ "$cache_hit" -eq 0 ]]; then
+				aics_model_cache_publish nomination "$item_fingerprint" "$iter_log"
 			fi
 		else
-			echo "model call failed; retrying missing candidates" >&2
+			echo "invalid batch response; retrying missing candidates" >&2
 		fi
 		remaining="$(pending_count "$batch_file" "$pending_file")"
 		[[ "$remaining" -eq 0 ]] && break
