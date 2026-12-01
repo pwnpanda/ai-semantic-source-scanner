@@ -351,7 +351,7 @@ def test_run_analyzer_deterministic_only_skips_llm_when_available(
         raise AssertionError("LLM loop should not run")
 
     monkeypatch.setattr("ai_codescan.analyzer.is_available", lambda _provider: True)
-    monkeypatch.setattr("ai_codescan.analyzer.subprocess.run", fail_if_called)
+    monkeypatch.setattr("ai_codescan.analyzer.run_skill_workers", fail_if_called)
 
     queue_path = run_analyzer(
         state,

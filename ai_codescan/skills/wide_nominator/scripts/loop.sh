@@ -16,6 +16,12 @@ BATCH_DIR="$RUN_DIR/nomination_batches"
 ITEM_DIR="$RUN_DIR/nomination_items"
 DONE_DIR="$RUN_DIR/.done"
 PARSE_RETRIES="${AI_CODESCAN_NOMINATION_PARSE_RETRIES:-2}"
+WORKER_INDEX="${AI_CODESCAN_WORKER_INDEX:-0}"
+WORKER_COUNT="${AI_CODESCAN_WORKER_COUNT:-1}"
+RETRY_STATE="${AI_CODESCAN_RETRY_STATE:-$RUN_DIR/.llm-retry-gate}"
+export LLM_CMD PYTHON_BIN RETRY_STATE
+# shellcheck source=/dev/null
+source "$(dirname "$SKILL_DIR")/llm_retry.sh"
 
 [[ -f "$QUEUE" ]] || {
 	echo "no queue at $QUEUE" >&2
@@ -26,29 +32,6 @@ PARSE_RETRIES="${AI_CODESCAN_NOMINATION_PARSE_RETRIES:-2}"
 	exit 1
 }
 [[ -f "$NOMS" ]] || : >"$NOMS"
-
-invoke_llm() {
-	local prompt_file attempt delay rc retries
-	prompt_file="$(mktemp)"
-	cat - >"$prompt_file"
-	delay="${AI_CODESCAN_LLM_RETRY_DELAY:-60}"
-	retries="${AI_CODESCAN_LLM_RETRIES:-5}"
-	rc=1
-	for attempt in $(seq 1 "$retries"); do
-		if [[ -n "$LLM_CMD" ]]; then
-			"$LLM_CMD" <"$prompt_file" && rc=0
-		else
-			claude -p "$(cat "$prompt_file")" && rc=0
-		fi
-		[[ "$rc" -eq 0 ]] && break
-		[[ "$attempt" -eq "$retries" ]] && break
-		printf 'llm attempt %d failed; retrying in %ds … ' "$attempt" "$delay" >&2
-		sleep "$delay"
-		delay=$((delay * 2))
-	done
-	unlink "$prompt_file"
-	return "$rc"
-}
 
 # Markdown backticks are literal prompt syntax.
 # shellcheck disable=SC2016
@@ -107,6 +90,9 @@ failures=0
 for batch_file in "$BATCH_DIR"/batch-*.json; do
 	[[ -f "$batch_file" ]] || continue
 	batch_index=$((batch_index + 1))
+	if (((batch_index - 1) % WORKER_COUNT != WORKER_INDEX)); then
+		continue
+	fi
 	batch_name="$(basename "$batch_file" .json)"
 	pending_file="$DONE_DIR/${batch_name}.pending.json"
 	remaining="$(pending_count "$batch_file" "$pending_file")"
@@ -120,7 +106,7 @@ for batch_file in "$BATCH_DIR"/batch-*.json; do
 	start_ts=$(date +%s)
 	for parse_attempt in $(seq 1 "$PARSE_RETRIES"); do
 		iter_log="$DONE_DIR/${batch_name}.attempt-${parse_attempt}.stdout"
-		if render_prompt "$pending_file" | invoke_llm >"$iter_log"; then
+		if render_prompt "$pending_file" | aics_invoke_llm >"$iter_log"; then
 			if ! ingest_output "$iter_log" "$pending_file" >/dev/null; then
 				echo "invalid batch response; retrying missing candidates" >&2
 			fi
@@ -144,8 +130,10 @@ if [[ "$failures" -ne 0 ]]; then
 	exit 1
 fi
 
-"$PYTHON_BIN" -m ai_codescan.nomination_batches render \
-	--queue "$QUEUE" \
-	--items-dir "$ITEM_DIR" \
-	--output "$NOMS"
+if [[ "$WORKER_COUNT" -eq 1 ]]; then
+	"$PYTHON_BIN" -m ai_codescan.nomination_batches render \
+		--queue "$QUEUE" \
+		--items-dir "$ITEM_DIR" \
+		--output "$NOMS"
+fi
 echo "[nominate] done" >&2

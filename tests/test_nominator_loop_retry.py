@@ -167,5 +167,6 @@ def test_every_skill_loop_retries_a_throttled_llm() -> None:
         p.parent.parent.name
         for p in ALL_LOOPS
         if "_LLM_RETRIES" not in p.read_text(encoding="utf-8")
+        and "llm_retry.sh" not in p.read_text(encoding="utf-8")
     ]
     assert not missing, f"skill loops with no LLM retry: {missing}"

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -15,6 +16,7 @@ import duckdb
 from ai_codescan.findings.model import Finding, Status, parse_finding, render_finding
 from ai_codescan.lineage import refresh_candidate_lineage
 from ai_codescan.llm import LLMConfig, is_available
+from ai_codescan.llm_workers import run_skill_workers
 from ai_codescan.nominator import write_llm_cmd_script
 from ai_codescan.review_cache import build_llm_context_fingerprint
 from ai_codescan.review_verdicts import sync_review_verdicts
@@ -240,6 +242,7 @@ def run_validator(  # noqa: PLR0912, PLR0915 - orchestrator inherently combines 
             effective,
             source_root=repo_dir / "source",
         )
+        env["AI_CODESCAN_PYTHON"] = sys.executable
         env["CLAUDE_NO_AUTO_REGISTER"] = "1"
         # Stage validation hints per finding so the skill can read them.
         hints_dir = state.run_dir / "validation_hints"
@@ -255,10 +258,9 @@ def run_validator(  # noqa: PLR0912, PLR0915 - orchestrator inherently combines 
                     encoding="utf-8",
                 )
         env["AI_CODESCAN_HINTS_DIR"] = str(hints_dir)
-        subprocess.run(  # noqa: S603 - argv-only, no shell
-            ["bash", str(SKILL_DIR / "scripts" / "loop.sh")],  # noqa: S607
-            env=env,
-            check=True,
+        run_skill_workers(
+            SKILL_DIR / "scripts" / "loop.sh",
+            environment=env,
         )
     _ = repo_dir  # reserved for future passes
 

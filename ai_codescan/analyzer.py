@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -19,6 +19,7 @@ from ai_codescan.findings.queue import (
 )
 from ai_codescan.lineage import refresh_candidate_lineage
 from ai_codescan.llm import LLMConfig, is_available
+from ai_codescan.llm_workers import run_skill_workers
 from ai_codescan.nominator import write_llm_cmd_script
 from ai_codescan.review_cache import build_llm_context_fingerprint
 from ai_codescan.review_verdicts import sync_review_verdicts
@@ -314,12 +315,12 @@ def run_analyzer(
         effective,
         source_root=repo_dir / "source",
     )
+    env["AI_CODESCAN_PYTHON"] = sys.executable
     env["CLAUDE_NO_AUTO_REGISTER"] = "1"
 
-    subprocess.run(  # noqa: S603 - argv-only, no shell
-        ["bash", str(SKILL_DIR / "scripts" / "loop.sh")],  # noqa: S607
-        env=env,
-        check=True,
+    run_skill_workers(
+        SKILL_DIR / "scripts" / "loop.sh",
+        environment=env,
     )
     conn = duckdb.connect(str(db_path))
     try:
