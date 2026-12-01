@@ -92,9 +92,18 @@ def test_tag_filtered_suite_uses_swift_pack(tmp_path: Path) -> None:
 
 
 def test_swift_database_uses_autobuild(tmp_path: Path) -> None:
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> None:
+        commands.append(command)
+        db_path = Path(command[3])
+        db_path.mkdir(parents=True)
+        (db_path / "codeql-database.yml").touch()
+
     with (
         patch("ai_codescan.engines.codeql.shutil.which", return_value="/usr/bin/codeql"),
-        patch("ai_codescan.engines.codeql.subprocess.run") as run,
+        patch("ai_codescan.engines.codeql._codeql_version", return_value="2.23.0"),
+        patch("ai_codescan.engines.codeql.subprocess.run", side_effect=fake_run),
     ):
         build_database(
             tmp_path,
@@ -103,7 +112,7 @@ def test_swift_database_uses_autobuild(tmp_path: Path) -> None:
             language="swift",
         )
 
-    command = run.call_args.args[0]
+    command = commands[-1]
     assert "--language=swift" in command
     assert "--build-mode=autobuild" in command
 
@@ -116,6 +125,7 @@ def test_database_failure_includes_stderr(tmp_path: Path) -> None:
     )
     with (
         patch("ai_codescan.engines.codeql.shutil.which", return_value="/usr/bin/codeql"),
+        patch("ai_codescan.engines.codeql._codeql_version", return_value="2.23.0"),
         patch("ai_codescan.engines.codeql.subprocess.run", side_effect=error),
         pytest.raises(RuntimeError, match="xcodebuild could not resolve the workspace"),
     ):
@@ -125,6 +135,135 @@ def test_database_failure_includes_stderr(tmp_path: Path) -> None:
             project_id="swift-app",
             language="swift",
         )
+
+
+def test_database_reuses_an_exact_extraction(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.js").write_text("export const value = 1;\n", encoding="utf-8")
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> None:
+        commands.append(command)
+        db_path = Path(command[3])
+        db_path.mkdir(parents=True)
+        (db_path / "codeql-database.yml").touch()
+
+    with (
+        patch("ai_codescan.engines.codeql.shutil.which", return_value="/usr/bin/codeql"),
+        patch("ai_codescan.engines.codeql._codeql_version", return_value="2.23.0"),
+        patch("ai_codescan.engines.codeql.subprocess.run", side_effect=fake_run),
+    ):
+        first = build_database(project, cache_dir=tmp_path / "cache", project_id="app")
+        second = build_database(project, cache_dir=tmp_path / "cache", project_id="app")
+
+    assert first == second
+    assert len(commands) == 1
+
+
+def test_database_rebuilds_after_source_changes(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    source = project / "app.js"
+    source.write_text("export const value = 1;\n", encoding="utf-8")
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> None:
+        commands.append(command)
+        db_path = Path(command[3])
+        db_path.mkdir(parents=True)
+        (db_path / "codeql-database.yml").touch()
+
+    with (
+        patch("ai_codescan.engines.codeql.shutil.which", return_value="/usr/bin/codeql"),
+        patch("ai_codescan.engines.codeql._codeql_version", return_value="2.23.0"),
+        patch("ai_codescan.engines.codeql.subprocess.run", side_effect=fake_run),
+    ):
+        build_database(project, cache_dir=tmp_path / "cache", project_id="app")
+        source.write_text("export const value = 2;\n", encoding="utf-8")
+        build_database(project, cache_dir=tmp_path / "cache", project_id="app")
+
+    assert len(commands) == 2
+
+
+def test_database_rebuilds_after_codeql_version_changes(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.js").write_text("export const value = 1;\n", encoding="utf-8")
+    commands: list[list[str]] = []
+    versions = iter(("2.22.0", "2.23.0"))
+
+    def fake_run(command: list[str], **_kwargs: object) -> None:
+        commands.append(command)
+        db_path = Path(command[3])
+        db_path.mkdir(parents=True)
+        (db_path / "codeql-database.yml").touch()
+
+    with (
+        patch("ai_codescan.engines.codeql.shutil.which", return_value="/usr/bin/codeql"),
+        patch("ai_codescan.engines.codeql._codeql_version", side_effect=versions),
+        patch("ai_codescan.engines.codeql.subprocess.run", side_effect=fake_run),
+    ):
+        build_database(project, cache_dir=tmp_path / "cache", project_id="app")
+        build_database(project, cache_dir=tmp_path / "cache", project_id="app")
+
+    assert len(commands) == 2
+
+
+def test_database_rebuilds_after_extractor_settings_change(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.js").write_text("export const value = 1;\n", encoding="utf-8")
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> None:
+        commands.append(command)
+        db_path = Path(command[3])
+        db_path.mkdir(parents=True)
+        (db_path / "codeql-database.yml").touch()
+
+    with (
+        patch("ai_codescan.engines.codeql.shutil.which", return_value="/usr/bin/codeql"),
+        patch("ai_codescan.engines.codeql._codeql_version", return_value="2.23.0"),
+        patch("ai_codescan.engines.codeql.subprocess.run", side_effect=fake_run),
+    ):
+        build_database(project, cache_dir=tmp_path / "cache", project_id="app")
+        build_database(
+            project,
+            cache_dir=tmp_path / "cache",
+            project_id="app",
+            language="java",
+        )
+
+    assert len(commands) == 2
+    assert "--language=javascript-typescript" in commands[0]
+    assert "--language=java-kotlin" in commands[1]
+    assert "--build-mode=none" in commands[1]
+
+
+def test_database_rebuilds_an_incomplete_cache_entry(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.js").write_text("export const value = 1;\n", encoding="utf-8")
+    cache = tmp_path / "cache"
+    incomplete_db = cache / "codeql" / "app.db"
+    incomplete_db.mkdir(parents=True)
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> None:
+        commands.append(command)
+        db_path = Path(command[3])
+        db_path.mkdir(parents=True)
+        (db_path / "codeql-database.yml").touch()
+
+    with (
+        patch("ai_codescan.engines.codeql.shutil.which", return_value="/usr/bin/codeql"),
+        patch("ai_codescan.engines.codeql._codeql_version", return_value="2.23.0"),
+        patch("ai_codescan.engines.codeql.subprocess.run", side_effect=fake_run),
+    ):
+        build_database(project, cache_dir=cache, project_id="app")
+
+    assert len(commands) == 1
 
 
 def test_tag_filtered_suite_emits_external_cwe_tags(tmp_path: Path) -> None:

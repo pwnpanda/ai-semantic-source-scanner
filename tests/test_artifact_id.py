@@ -100,12 +100,17 @@ def test_codeql_direct_entrypoints_keep_all_paths_inside_cache(
     project.mkdir()
     calls: list[list[str]] = []
     monkeypatch.setattr(codeql, "_ensure_codeql_on_path", lambda: None)
+    monkeypatch.setattr(codeql, "_codeql_version", lambda: "2.23.0")
     monkeypatch.setattr(codeql, "ensure_query_pack", lambda _language: None)
-    monkeypatch.setattr(
-        codeql.subprocess,
-        "run",
-        lambda argv, **_kwargs: calls.append(argv),
-    )
+
+    def fake_codeql_run(argv: list[str], **_kwargs: object) -> None:
+        calls.append(argv)
+        if argv[1:3] == ["database", "create"]:
+            database = Path(argv[3])
+            database.mkdir(parents=True)
+            (database / "codeql-database.yml").touch()
+
+    monkeypatch.setattr(codeql.subprocess, "run", fake_codeql_run)
 
     db_path = codeql.build_database(
         project,
