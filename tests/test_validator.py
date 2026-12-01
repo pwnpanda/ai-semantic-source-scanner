@@ -140,14 +140,17 @@ def test_run_validator_passes_per_finding_hints_dir_and_source_root(
     )
     captured_env: dict[str, str] = {}
 
-    def fake_run(*_args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
-        env = kwargs.get("env")
-        assert isinstance(env, dict)
-        captured_env.update({str(k): str(v) for k, v in env.items()})
-        return subprocess.CompletedProcess(args=[], returncode=0)
+    def fake_workers(
+        _script: Path,
+        *,
+        environment: dict[str, str],
+        worker_count: int | None = None,
+    ) -> None:
+        assert worker_count is None
+        captured_env.update(environment)
 
     monkeypatch.setattr("ai_codescan.validator.is_available", lambda _provider: True)
-    monkeypatch.setattr("ai_codescan.validator.subprocess.run", fake_run)
+    monkeypatch.setattr("ai_codescan.validator.run_skill_workers", fake_workers)
 
     run_validator(state, repo_dir=repo_dir)
 

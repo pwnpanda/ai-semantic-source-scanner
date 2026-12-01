@@ -9,7 +9,6 @@ import re
 import shlex
 import shutil
 import stat
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -23,7 +22,8 @@ from ai_codescan.lineage import (
     reset_candidate_lineage,
 )
 from ai_codescan.llm import LLMConfig, build_argv, is_available
-from ai_codescan.nomination_batches import write_candidate_batches
+from ai_codescan.llm_workers import run_skill_workers
+from ai_codescan.nomination_batches import render_nominations, write_candidate_batches
 from ai_codescan.review_cache import build_llm_context_fingerprint
 from ai_codescan.runs.state import RunState, save
 from ai_codescan.scoring import (
@@ -462,10 +462,14 @@ def run_nominator(
     env["AI_CODESCAN_PYTHON"] = sys.executable
     env["CLAUDE_NO_AUTO_REGISTER"] = "1"
 
-    subprocess.run(  # noqa: S603 - argv-only, no shell; bash is on PATH
-        ["bash", str(SKILL_DIR / "scripts" / "loop.sh")],  # noqa: S607
-        env=env,
-        check=True,
+    run_skill_workers(
+        SKILL_DIR / "scripts" / "loop.sh",
+        environment=env,
+    )
+    render_nominations(
+        state.run_dir / "queue.jsonl",
+        items_dir=state.run_dir / "nomination_items",
+        output_path=nominations_path,
     )
     refresh_candidate_lineage(state.run_dir)
     return nominations_path
