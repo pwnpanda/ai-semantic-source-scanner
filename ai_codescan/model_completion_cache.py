@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import logging
 import os
 import re
 import shutil
@@ -14,12 +13,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ai_codescan.cache_gc import cache_entry_lock, mark_cache_entry_used
+
 _CACHE_VERSION = 2
 _MAX_CACHE_AGE_SECONDS = 30 * 24 * 60 * 60
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SAFE_KEY = re.compile(r"^[a-f0-9]{64}$")
-
-log = logging.getLogger(__name__)
 
 
 def _entry_path(cache_root: Path, stage: str, key: str) -> Path:
@@ -83,18 +82,16 @@ def restore_completion(
 ) -> bool:
     """Restore one exact cached completion and reject incomplete entries."""
     entry = _entry_path(cache_root, stage, key)
-    completion = _read_valid_completion(entry, stage=stage, key=key)
-    if completion is None:
-        return False
-    try:
-        os.utime(entry, None)
-    except OSError as exc:
-        log.debug("could not update model cache access time for %s: %s", entry, exc)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=output_path.parent, delete=False) as handle:
-        handle.write(completion)
-        temporary_path = Path(handle.name)
-    temporary_path.replace(output_path)
+    with cache_entry_lock(entry):
+        completion = _read_valid_completion(entry, stage=stage, key=key)
+        if completion is None:
+            return False
+        mark_cache_entry_used(entry)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=output_path.parent, delete=False) as handle:
+            handle.write(completion)
+            temporary_path = Path(handle.name)
+        temporary_path.replace(output_path)
     return True
 
 
@@ -108,37 +105,35 @@ def publish_completion(
     """Publish one completion through an atomic directory rename."""
     entry = _entry_path(cache_root, stage, key)
     completion = input_path.read_bytes()
-    if _read_valid_completion(entry, stage=stage, key=key) is not None:
-        return
-    if entry.exists():
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry)
-        else:
-            entry.unlink()
-    stage_dir = entry.parent
-    stage_dir.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=".pending-", dir=stage_dir))
-    try:
-        (temporary / "completion.txt").write_bytes(completion)
-        manifest = {
-            "created_at": time.time(),
-            "key": key,
-            "sha256": _digest(completion),
-            "size": len(completion),
-            "stage": stage,
-            "version": _CACHE_VERSION,
-        }
-        (temporary / "manifest.json").write_text(
-            json.dumps(manifest, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        try:
-            os.rename(temporary, entry)
-        except FileExistsError:
+    with cache_entry_lock(entry, exclusive=True):
+        if _read_valid_completion(entry, stage=stage, key=key) is not None:
             return
-    finally:
-        if temporary.exists():
-            shutil.rmtree(temporary)
+        if entry.exists():
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+        stage_dir = entry.parent
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        temporary = Path(tempfile.mkdtemp(prefix=".pending-", dir=stage_dir))
+        try:
+            (temporary / "completion.txt").write_bytes(completion)
+            manifest = {
+                "created_at": time.time(),
+                "key": key,
+                "sha256": _digest(completion),
+                "size": len(completion),
+                "stage": stage,
+                "version": _CACHE_VERSION,
+            }
+            (temporary / "manifest.json").write_text(
+                json.dumps(manifest, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            os.rename(temporary, entry)
+        finally:
+            if temporary.exists():
+                shutil.rmtree(temporary)
 
 
 def _build_parser() -> argparse.ArgumentParser:

@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+from ai_codescan.cache_gc import prune_repository_caches
 from ai_codescan.cache_state import scan_db_stage
 from ai_codescan.engines import semgrep as semgrep_engine
 from ai_codescan.engines.semgrep import configured_rules_roots
@@ -1252,6 +1253,18 @@ def _mark_stage_complete(
     save_state(opts.cache_root, state)
 
 
+def _cleanup_repository_caches(repo_dir: Path) -> None:
+    results = prune_repository_caches(repo_dir)
+    removed_entries = sum(result.removed_entries for result in results.values())
+    removed_bytes = sum(result.removed_bytes for result in results.values())
+    skipped_active = sum(result.skipped_active for result in results.values())
+    if removed_entries or skipped_active:
+        sys.stderr.write(
+            f"[cache] removed {removed_entries} entries and {removed_bytes} bytes. "
+            f"Kept {skipped_active} active entries.\n"
+        )
+
+
 def drive_pipeline(  # noqa: PLR0912 - top-level loop; helpers absorb the rest
     opts: DriveOptions,
     *,
@@ -1346,6 +1359,7 @@ def drive_pipeline(  # noqa: PLR0912 - top-level loop; helpers absorb the rest
             fingerprint=fingerprint,
         )
 
+    _cleanup_repository_caches(repo_dir)
     return 0
 
 
