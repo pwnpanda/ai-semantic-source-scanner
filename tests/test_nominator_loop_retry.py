@@ -97,6 +97,7 @@ def test_transient_llm_failure_is_retried(tmp_path: Path) -> None:
     ids = _ID_LINE.findall((run_dir / "nominations.md").read_text(encoding="utf-8"))
     assert ids == ["N-001"], f"transient failure lost the candidate: {result.stderr}"
     assert counter.read_text(encoding="utf-8") == "xx", "expected exactly one retry"
+    assert (run_dir / ".llm-retry-gate.serialized").is_file()
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not on PATH")

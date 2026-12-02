@@ -36,6 +36,20 @@ def test_skill_workers_report_failed_indexes(tmp_path: Path) -> None:
         run_skill_workers(script, environment=os.environ, worker_count=2)
 
 
+def test_skill_workers_reset_retry_state(tmp_path: Path) -> None:
+    script = tmp_path / "worker.sh"
+    _write_script(script, '[[ ! -e "$AI_CODESCAN_RETRY_STATE.serialized" ]]\n')
+    retry_state = tmp_path / "retry"
+    retry_state.write_text("1\n", encoding="utf-8")
+    (tmp_path / "retry.serialized").touch()
+    environment = dict(os.environ)
+    environment["AI_CODESCAN_RETRY_STATE"] = str(retry_state)
+
+    run_skill_workers(script, environment=environment, worker_count=2)
+
+    assert not retry_state.exists()
+
+
 @pytest.mark.parametrize("value", ["0", "9", "many"])
 def test_configured_worker_count_rejects_invalid_values(value: str) -> None:
     with pytest.raises(ValueError, match="AI_CODESCAN_LLM_WORKERS"):

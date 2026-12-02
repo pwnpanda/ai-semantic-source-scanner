@@ -9,6 +9,8 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from ai_codescan.llm_retry import reset_retry_gate
+
 DEFAULT_LLM_WORKERS = 2
 _MAX_LLM_WORKERS = 8
 
@@ -51,6 +53,8 @@ def run_skill_workers(
     count = worker_count if worker_count is not None else configured_worker_count(environment)
     if not 1 <= count <= _MAX_LLM_WORKERS:
         raise ValueError(f"worker_count must be between 1 and {_MAX_LLM_WORKERS}, got {count}")
+    if retry_state := environment.get("AI_CODESCAN_RETRY_STATE"):
+        reset_retry_gate(Path(retry_state))
     with ThreadPoolExecutor(max_workers=count, thread_name_prefix="aics-llm") as executor:
         futures = [
             executor.submit(_run_worker, script, environment, index, count)
