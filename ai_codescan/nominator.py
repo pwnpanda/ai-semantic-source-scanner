@@ -15,7 +15,11 @@ from typing import Any
 
 import duckdb
 
-from ai_codescan.evidence import build_evidence_bundle, write_evidence_bundle
+from ai_codescan.evidence import (
+    build_compact_review_context,
+    build_evidence_bundle,
+    write_evidence_bundle,
+)
 from ai_codescan.lineage import (
     record_candidates,
     refresh_candidate_lineage,
@@ -270,6 +274,11 @@ def _stage_inputs(
                 **q,
                 "bundle_json": str(bundle_json),
                 "bundle_md": str(bundle_md),
+                "review_context": build_compact_review_context(
+                    conn,
+                    bundle,
+                    source_root=repo_dir / "source",
+                ),
             }
             enriched_queue.append(enriched)
             f.write(json.dumps(enriched) + "\n")
