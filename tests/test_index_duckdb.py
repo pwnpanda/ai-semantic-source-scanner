@@ -97,8 +97,126 @@ def test_ingest_files_and_symbols(tmp_path: Path) -> None:
     )
     rows = conn.execute("SELECT id, kind, display_name FROM symbols").fetchall()
     assert ("synthetic:abc123", "function", "greet") in rows
-    xref_rows = conn.execute("SELECT kind, file, line FROM xrefs").fetchall()
-    assert ("call", source.as_posix(), 5) in xref_rows
+    xref_rows = conn.execute("SELECT caller_id, callee_id, kind, file, line FROM xrefs").fetchall()
+    assert (None, "synthetic:abc123", "call", source.as_posix(), 5) in xref_rows
+
+
+def test_ingest_resolves_unique_tree_sitter_calls_across_files(tmp_path: Path) -> None:
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    route = source_root / "route.ts"
+    handler = source_root / "handler.ts"
+    database = source_root / "database.ts"
+    for path in (route, handler, database):
+        path.write_text("line one\nline two\nline three\n", encoding="utf-8")
+    symbols = [
+        {
+            "file": route.as_posix(),
+            "kind": "function",
+            "name": "route",
+            "range": [1, 3],
+            "syntheticId": "synthetic:route",
+        },
+        {
+            "file": handler.as_posix(),
+            "kind": "function",
+            "name": "handler",
+            "range": [1, 3],
+            "syntheticId": "synthetic:handler",
+        },
+        {
+            "file": database.as_posix(),
+            "kind": "function",
+            "name": "query",
+            "range": [1, 3],
+            "syntheticId": "synthetic:query",
+        },
+    ]
+    xrefs = [
+        {
+            "file": route.as_posix(),
+            "kind": "call",
+            "line": 2,
+            "calleeText": "handler(request)",
+        },
+        {
+            "file": handler.as_posix(),
+            "kind": "call",
+            "line": 2,
+            "calleeText": "database.query(input)",
+        },
+    ]
+    conn = duckdb.connect(str(tmp_path / "calls.duckdb"))
+    apply_schema(conn)
+
+    ingest(
+        conn,
+        files=[{"file": path.as_posix(), "lang": "ts"} for path in (route, handler, database)],
+        symbols=symbols,
+        xrefs=xrefs,
+        scip_lookup={},
+        project_id="app",
+        snapshot_root=source_root,
+    )
+
+    edges = conn.execute("SELECT caller_id, callee_id FROM xrefs ORDER BY caller_id").fetchall()
+    assert edges == [
+        ("synthetic:handler", "synthetic:query"),
+        ("synthetic:route", "synthetic:handler"),
+    ]
+
+
+def test_ingest_leaves_ambiguous_tree_sitter_callee_unresolved(tmp_path: Path) -> None:
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    caller = source_root / "caller.ts"
+    first = source_root / "first.ts"
+    second = source_root / "second.ts"
+    for path in (caller, first, second):
+        path.write_text("line one\nline two\n", encoding="utf-8")
+    symbols = [
+        {
+            "file": caller.as_posix(),
+            "kind": "function",
+            "name": "caller",
+            "range": [1, 2],
+            "syntheticId": "synthetic:caller",
+        },
+        *[
+            {
+                "file": path.as_posix(),
+                "kind": "function",
+                "name": "query",
+                "range": [1, 2],
+                "syntheticId": f"synthetic:query-{index}",
+            }
+            for index, path in enumerate((first, second), start=1)
+        ],
+    ]
+    conn = duckdb.connect(str(tmp_path / "ambiguous.duckdb"))
+    apply_schema(conn)
+
+    ingest(
+        conn,
+        files=[{"file": path.as_posix(), "lang": "ts"} for path in (caller, first, second)],
+        symbols=symbols,
+        xrefs=[
+            {
+                "file": caller.as_posix(),
+                "kind": "call",
+                "line": 2,
+                "calleeText": "query(value)",
+            }
+        ],
+        scip_lookup={},
+        project_id="app",
+        snapshot_root=source_root,
+    )
+
+    assert conn.execute("SELECT caller_id, callee_id FROM xrefs").fetchone() == (
+        "synthetic:caller",
+        None,
+    )
 
 
 def test_ingest_prefers_scip_symbol_over_synthetic(tmp_path: Path) -> None:
@@ -133,6 +251,57 @@ def test_ingest_prefers_scip_symbol_over_synthetic(tmp_path: Path) -> None:
     )
     rows = conn.execute("SELECT id, sym FROM symbols").fetchall()
     assert ("scip:npm/@p/0.0.1/x.ts/greet#", "scip:npm/@p/0.0.1/x.ts/greet#") in rows
+
+
+def test_ingest_resolved_calls_use_scip_symbol_ids(tmp_path: Path) -> None:
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    source = source_root / "x.ts"
+    source.write_text("caller\ntarget()\nrest\ntarget\nrest\n", encoding="utf-8")
+    symbols = [
+        {
+            "file": source.as_posix(),
+            "kind": "function",
+            "name": "caller",
+            "range": [1, 3],
+            "syntheticId": "synthetic:caller",
+        },
+        {
+            "file": source.as_posix(),
+            "kind": "function",
+            "name": "target",
+            "range": [4, 5],
+            "syntheticId": "synthetic:target",
+        },
+    ]
+    scip_lookup = {
+        (source.as_posix(), 1, 3): "scip:caller",
+        (source.as_posix(), 4, 5): "scip:target",
+    }
+    conn = duckdb.connect(str(tmp_path / "scip-calls.duckdb"))
+    apply_schema(conn)
+
+    ingest(
+        conn,
+        files=[{"file": source.as_posix(), "lang": "ts"}],
+        symbols=symbols,
+        xrefs=[
+            {
+                "file": source.as_posix(),
+                "kind": "call",
+                "line": 2,
+                "calleeText": "target()",
+            }
+        ],
+        scip_lookup=scip_lookup,
+        project_id="app",
+        snapshot_root=source_root,
+    )
+
+    assert conn.execute("SELECT caller_id, callee_id FROM xrefs").fetchone() == (
+        "scip:caller",
+        "scip:target",
+    )
 
 
 def test_ingest_validates_all_ast_paths_before_inserting(tmp_path: Path) -> None:

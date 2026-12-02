@@ -3,10 +3,13 @@
 import logging
 from pathlib import Path
 
+import duckdb
 import pytest
 
 from ai_codescan.ast import runner as runner_mod
 from ai_codescan.ast.runner import AstJob, run_jobs
+from ai_codescan.index.duckdb_ingest import ingest
+from ai_codescan.index.duckdb_schema import apply_schema
 
 
 @pytest.mark.integration
@@ -19,6 +22,39 @@ def test_run_jobs_yields_records_for_typescript(tmp_path: Path) -> None:
     assert "file" in kinds
     assert any(r["type"] == "symbol" and r["name"] == "greet" for r in records)
     assert any(r["type"] == "xref" and r["kind"] == "call" for r in records)
+
+
+@pytest.mark.integration
+def test_typescript_ast_calls_create_call_graph_edges(tmp_path: Path) -> None:
+    source = tmp_path / "x.ts"
+    source.write_text(
+        "export function greet() { return 'hi'; }\nexport function handler() { return greet(); }\n",
+        encoding="utf-8",
+    )
+    records = list(run_jobs([AstJob(kind="ts", project_root=tmp_path, files=[source])]))
+    conn = duckdb.connect(str(tmp_path / "index.duckdb"))
+    apply_schema(conn)
+
+    ingest(
+        conn,
+        files=[record for record in records if record["type"] == "file"],
+        symbols=[record for record in records if record["type"] == "symbol"],
+        xrefs=[record for record in records if record["type"] == "xref"],
+        scip_lookup={},
+        project_id="app",
+        snapshot_root=tmp_path,
+    )
+
+    edge = conn.execute(
+        """
+        SELECT caller.display_name, callee.display_name
+        FROM xrefs
+        JOIN symbols AS caller ON caller.id = xrefs.caller_id
+        JOIN symbols AS callee ON callee.id = xrefs.callee_id
+        WHERE caller.display_name = 'handler' AND callee.display_name = 'greet'
+        """
+    ).fetchone()
+    assert edge == ("handler", "greet")
 
 
 @pytest.mark.integration
