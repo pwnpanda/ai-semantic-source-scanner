@@ -81,6 +81,7 @@ QUERY_SUITE = _QUERY_SUITES["javascript"]
 """Default JavaScript suite — kept as a public alias for back-compat."""
 
 _DATABASE_CACHE_VERSION = 1
+_SARIF_CACHE_VERSION = 1
 
 
 def _ensure_codeql_on_path() -> None:
@@ -115,6 +116,45 @@ def _codeql_version() -> str:
     return output
 
 
+def _tool_identity(command: list[str]) -> dict[str, object]:
+    executable = shutil.which(command[0])
+    if executable is None:
+        return {"available": False, "tool": command[0]}
+    path = Path(executable).resolve()
+    try:
+        stat = path.stat()
+        result = subprocess.run(  # noqa: S603 - resolved host tool and fixed version arguments
+            [path.as_posix(), *command[1:]],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        return {
+            "available": False,
+            "error": str(exc),
+            "path": path.as_posix(),
+            "tool": command[0],
+        }
+    return {
+        "available": True,
+        "modified_ns": stat.st_mtime_ns,
+        "output": (result.stdout + result.stderr).strip(),
+        "path": path.as_posix(),
+        "returncode": result.returncode,
+        "size": stat.st_size,
+        "tool": command[0],
+    }
+
+
+def _toolchain_identity(language: str) -> list[dict[str, object]]:
+    commands: dict[str, tuple[list[str], ...]] = {
+        "go": (["go", "version"],),
+        "swift": (["swift", "--version"], ["xcodebuild", "-version"]),
+    }
+    return [_tool_identity(command) for command in commands.get(language, ())]
+
+
 def _database_build_mode(language: str) -> str:
     if language in _CODEQL_BUILD_MODE_LANGS:
         return "none"
@@ -137,6 +177,7 @@ def _database_fingerprint(
             "codeql_version": _codeql_version(),
             "files": files,
             "language": _CODEQL_LANGUAGE_FLAG[language],
+            "toolchains": _toolchain_identity(language),
             "version": _DATABASE_CACHE_VERSION,
         },
         sort_keys=True,
@@ -298,6 +339,132 @@ class CodeqlResult:
     project_id: str
 
 
+def _resolved_queries_identity(suite_arg: str) -> str:
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed CodeQL resolver command
+            ["codeql", "resolve", "queries", "--format=json", "--", suite_arg],  # noqa: S607
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = exc.stderr.strip() if isinstance(exc.stderr, str) else ""
+        raise RuntimeError(
+            f"codeql query resolution failed with exit {exc.returncode}: {detail or 'no stderr'}"
+        ) from exc
+    try:
+        queries = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("codeql query resolution returned invalid JSON") from exc
+    if not isinstance(queries, list) or not all(isinstance(query, str) for query in queries):
+        raise RuntimeError("codeql query resolution returned an invalid query list")
+    payload = json.dumps(sorted(queries), separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _extension_pack_identity(extension_packs: list[Path] | None) -> list[dict[str, object]]:
+    identities: list[dict[str, object]] = []
+    for pack in sorted(extension_packs or [], key=lambda path: path.as_posix()):
+        if pack.is_dir():
+            files = [(entry.path, entry.sha256, entry.size) for entry in build_manifest(pack)]
+            identities.append({"files": files, "path": pack.resolve().as_posix()})
+        elif pack.is_file() and not pack.is_symlink():
+            data = pack.read_bytes()
+            identities.append(
+                {
+                    "path": pack.resolve().as_posix(),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "size": len(data),
+                }
+            )
+        else:
+            identities.append({"missing": True, "path": pack.as_posix()})
+    return identities
+
+
+def _query_fingerprint(
+    *,
+    database_fingerprint: str,
+    language: str,
+    codeql_tags: list[str],
+    suite_arg: str,
+    extension_packs: list[Path] | None,
+) -> str:
+    payload = json.dumps(
+        {
+            "codeql_tags": sorted({_suite_tag(tag) for tag in codeql_tags}),
+            "codeql_version": _codeql_version(),
+            "database_fingerprint": database_fingerprint,
+            "extension_packs": _extension_pack_identity(extension_packs),
+            "language": language,
+            "query_pack": _QUERY_PACKS[language],
+            "resolved_queries": _resolved_queries_identity(suite_arg),
+            "suite": _QUERY_SUITES[language],
+            "version": _SARIF_CACHE_VERSION,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _valid_sarif_details(sarif_path: Path) -> tuple[str, int] | None:
+    if not sarif_path.is_file() or sarif_path.is_symlink():
+        return None
+    try:
+        data = sarif_path.read_bytes()
+        document = json.loads(data)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if (
+        not isinstance(document, dict)
+        or document.get("version") != "2.1.0"
+        or not isinstance(document.get("runs"), list)
+    ):
+        return None
+    return (hashlib.sha256(data).hexdigest(), len(data))
+
+
+def _sarif_cache_matches(metadata_path: Path, sarif_path: Path, fingerprint: str) -> bool:
+    details = _valid_sarif_details(sarif_path)
+    if details is None or not metadata_path.is_file() or metadata_path.is_symlink():
+        return False
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    sha256, size = details
+    expected = {
+        "fingerprint": fingerprint,
+        "sarif_sha256": sha256,
+        "size": size,
+        "version": _SARIF_CACHE_VERSION,
+    }
+    return metadata == expected
+
+
+def _write_sarif_metadata(metadata_path: Path, sarif_path: Path, fingerprint: str) -> None:
+    details = _valid_sarif_details(sarif_path)
+    if details is None:
+        raise RuntimeError(f"codeql database analyze produced invalid SARIF: {sarif_path}")
+    sha256, size = details
+    temporary = metadata_path.with_suffix(metadata_path.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(
+            {
+                "fingerprint": fingerprint,
+                "sarif_sha256": sha256,
+                "size": size,
+                "version": _SARIF_CACHE_VERSION,
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(metadata_path)
+
+
 def _suite_tag(tag: str) -> str:
     """Map a taxonomy CWE tag onto the tag CodeQL queries actually carry.
 
@@ -367,12 +534,36 @@ def run_queries(  # noqa: PLR0913 - keyword-only knobs are clearer than packing 
     sarif_dir.mkdir(parents=True, exist_ok=True)
     sarif_path = sarif_dir / f"{project_id}.sarif"
 
-    if codeql_tags:
+    normalized_tags = sorted(set(codeql_tags))
+    if normalized_tags:
         suite_path = sarif_dir / f"{project_id}.filter.qls"
-        _write_tag_filtered_suite(suite_path, codeql_tags, language=language)
+        _write_tag_filtered_suite(suite_path, normalized_tags, language=language)
         suite_arg: str = str(suite_path)
     else:
         suite_arg = _QUERY_SUITES[language]
+
+    database_metadata = cache_dir / "codeql" / f"{project_id}.db.aics.json"
+    database_fingerprint = _read_database_fingerprint(database_metadata)
+    sarif_metadata = sarif_dir / f"{project_id}.sarif.aics.json"
+    query_fingerprint = (
+        _query_fingerprint(
+            database_fingerprint=database_fingerprint,
+            language=language,
+            codeql_tags=normalized_tags,
+            suite_arg=suite_arg,
+            extension_packs=extension_packs,
+        )
+        if database_fingerprint is not None
+        else None
+    )
+    if query_fingerprint is not None and _sarif_cache_matches(
+        sarif_metadata,
+        sarif_path,
+        query_fingerprint,
+    ):
+        log.info("reusing CodeQL SARIF for %s", project_id)
+        return CodeqlResult(sarif_path=sarif_path, db_path=db_path, project_id=project_id)
+    sarif_metadata.unlink(missing_ok=True)
 
     cmd = [
         "codeql",
@@ -392,4 +583,8 @@ def run_queries(  # noqa: PLR0913 - keyword-only knobs are clearer than packing 
     # S603/S607: argv list with literal "codeql" on PATH; arguments are
     # constructed locally (no shell), with validated paths and tag strings.
     _run_codeql_command(cmd)  # noqa: S607
+    if query_fingerprint is not None:
+        _write_sarif_metadata(sarif_metadata, sarif_path, query_fingerprint)
+    elif _valid_sarif_details(sarif_path) is None:
+        raise RuntimeError(f"codeql database analyze produced invalid SARIF: {sarif_path}")
     return CodeqlResult(sarif_path=sarif_path, db_path=db_path, project_id=project_id)

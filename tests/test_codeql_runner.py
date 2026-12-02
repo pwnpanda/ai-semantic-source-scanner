@@ -1,5 +1,6 @@
 """Tests for ai_codescan.engines.codeql."""
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -210,6 +211,46 @@ def test_database_rebuilds_after_codeql_version_changes(tmp_path: Path) -> None:
     assert len(commands) == 2
 
 
+def test_go_database_rebuilds_after_toolchain_changes(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "main.go").write_text("package main\n", encoding="utf-8")
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> None:
+        commands.append(command)
+        db_path = Path(command[3])
+        db_path.mkdir(parents=True)
+        (db_path / "codeql-database.yml").touch()
+
+    toolchains = iter(
+        (
+            [{"tool": "go", "version": "go1.24"}],
+            [{"tool": "go", "version": "go1.25"}],
+        )
+    )
+    with (
+        patch("ai_codescan.engines.codeql.shutil.which", return_value="/usr/bin/codeql"),
+        patch("ai_codescan.engines.codeql._codeql_version", return_value="2.23.0"),
+        patch("ai_codescan.engines.codeql._toolchain_identity", side_effect=toolchains),
+        patch("ai_codescan.engines.codeql.subprocess.run", side_effect=fake_run),
+    ):
+        build_database(
+            project,
+            cache_dir=tmp_path / "cache",
+            project_id="app",
+            language="go",
+        )
+        build_database(
+            project,
+            cache_dir=tmp_path / "cache",
+            project_id="app",
+            language="go",
+        )
+
+    assert len(commands) == 2
+
+
 def test_database_rebuilds_after_extractor_settings_change(tmp_path: Path) -> None:
     project = tmp_path / "project"
     project.mkdir()
@@ -362,6 +403,100 @@ def test_ensure_query_pack_raises_after_exhausting_retries() -> None:
             ensure_query_pack("java")
     # 1 initial attempt + 2 retries.
     assert mock_run.call_count == 3
+
+
+def _seed_query_cache_database(tmp_path: Path) -> tuple[Path, Path]:
+    cache = tmp_path / "cache"
+    codeql_dir = cache / "codeql"
+    db_path = codeql_dir / "app.db"
+    db_path.mkdir(parents=True)
+    (db_path / "codeql-database.yml").touch()
+    (codeql_dir / "app.db.aics.json").write_text(
+        json.dumps({"fingerprint": "database-key", "version": 1}) + "\n",
+        encoding="utf-8",
+    )
+    return cache, db_path
+
+
+def _fake_analyze(commands: list[list[str]], command: list[str], **_kwargs: object) -> None:
+    commands.append(command)
+    output = Path(command[command.index("--output") + 1])
+    output.write_text(
+        json.dumps({"version": "2.1.0", "runs": []}) + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_sarif_cache_reuses_only_exact_query_inputs(tmp_path: Path) -> None:
+    cache, db_path = _seed_query_cache_database(tmp_path)
+    extension_pack = tmp_path / "extension"
+    extension_pack.mkdir()
+    extension_file = extension_pack / "models.yml"
+    extension_file.write_text("extensions: []\n", encoding="utf-8")
+    commands: list[list[str]] = []
+    query_identity = ["query-pack-one"]
+
+    with (
+        patch("ai_codescan.engines.codeql._ensure_codeql_on_path"),
+        patch("ai_codescan.engines.codeql.ensure_query_pack"),
+        patch("ai_codescan.engines.codeql._codeql_version", return_value="2.23.0"),
+        patch(
+            "ai_codescan.engines.codeql._resolved_queries_identity",
+            side_effect=lambda _suite: query_identity[0],
+        ),
+        patch(
+            "ai_codescan.engines.codeql._run_codeql_command",
+            side_effect=lambda command, **kwargs: _fake_analyze(commands, command, **kwargs),
+        ),
+    ):
+        for _attempt in range(2):
+            run_queries(
+                db_path,
+                cache_dir=cache,
+                project_id="app",
+                codeql_tags=["security/cwe/cwe-089"],
+                extension_packs=[extension_pack],
+            )
+        assert len(commands) == 1
+
+        run_queries(
+            db_path,
+            cache_dir=cache,
+            project_id="app",
+            codeql_tags=["security/cwe/cwe-079"],
+            extension_packs=[extension_pack],
+        )
+        assert len(commands) == 2
+
+        extension_file.write_text("extensions:\n  - addsTo: {}\n", encoding="utf-8")
+        run_queries(
+            db_path,
+            cache_dir=cache,
+            project_id="app",
+            codeql_tags=["security/cwe/cwe-079"],
+            extension_packs=[extension_pack],
+        )
+        assert len(commands) == 3
+
+        query_identity[0] = "query-pack-two"
+        result = run_queries(
+            db_path,
+            cache_dir=cache,
+            project_id="app",
+            codeql_tags=["security/cwe/cwe-079"],
+            extension_packs=[extension_pack],
+        )
+        assert len(commands) == 4
+
+        result.sarif_path.write_text("partial", encoding="utf-8")
+        run_queries(
+            db_path,
+            cache_dir=cache,
+            project_id="app",
+            codeql_tags=["security/cwe/cwe-079"],
+            extension_packs=[extension_pack],
+        )
+        assert len(commands) == 5
 
 
 @pytest.mark.integration
