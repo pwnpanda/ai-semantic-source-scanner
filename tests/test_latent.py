@@ -43,30 +43,31 @@ def test_latent_artifacts_include_unverified_security_primitive(tmp_path: Path) 
 def test_rejected_or_nonlatent_findings_are_not_in_latent_report(tmp_path: Path) -> None:
     findings_dir = tmp_path / "findings"
     findings_dir.mkdir()
-    base = {
-        "nomination_id": "N-1",
-        "flow_id": "flow-1",
-        "cwe": "CWE-918",
-        "title": "Request primitive",
-        "body": "Body.",
-    }
     _write_finding(
         findings_dir / "F-rejected.md",
         Finding(
             finding_id="F-rejected",
+            nomination_id="N-1",
+            flow_id="flow-1",
+            cwe="CWE-918",
             status="rejected",
+            title="Request primitive",
+            body="Body.",
             exploitability="latent",
             unmet_prerequisites=("A sensitive same-origin endpoint becomes reachable.",),
-            **base,
         ),
     )
     _write_finding(
         findings_dir / "F-demonstrated.md",
         Finding(
             finding_id="F-demonstrated",
+            nomination_id="N-1",
+            flow_id="flow-1",
+            cwe="CWE-918",
             status="verified",
+            title="Request primitive",
+            body="Body.",
             exploitability="demonstrated",
-            **base,
         ),
     )
 
