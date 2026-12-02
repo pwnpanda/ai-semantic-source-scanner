@@ -28,6 +28,11 @@ from pathlib import Path
 from google.protobuf.message import DecodeError
 
 from ai_codescan.artifact_id import normalize_artifact_id
+from ai_codescan.cache_gc import (
+    cache_entry_lock,
+    downgrade_cache_entry_lock,
+    mark_cache_entry_used,
+)
 from ai_codescan.manifest import IGNORED_SOURCE_DIRS, build_manifest
 from ai_codescan.third_party import scip_pb2
 
@@ -222,11 +227,11 @@ def isolated_node_dependency_workspace(
     workspace_parent = cache_dir / "scip" / "node-dependencies"
     workspace_parent.mkdir(parents=True, exist_ok=True)
     cache_entry = workspace_parent / fingerprint
-    if _node_dependency_cache_is_complete(cache_entry, fingerprint):
-        yield cache_entry / "source"
-        return
-    if cache_entry.exists():
-        shutil.rmtree(cache_entry)
+    with cache_entry_lock(cache_entry):
+        if _node_dependency_cache_is_complete(cache_entry, fingerprint):
+            mark_cache_entry_used(cache_entry)
+            yield cache_entry / "source"
+            return
     temporary = Path(tempfile.mkdtemp(prefix=".pending-", dir=workspace_parent))
     try:
         workspace = temporary / "source"
@@ -242,12 +247,14 @@ def isolated_node_dependency_workspace(
             indexer="npm ci",
         )
         _write_node_dependency_marker(temporary, fingerprint)
-        try:
-            os.rename(temporary, cache_entry)
-        except OSError:
+        with cache_entry_lock(cache_entry, exclusive=True) as lock:
             if not _node_dependency_cache_is_complete(cache_entry, fingerprint):
-                raise
-        yield cache_entry / "source"
+                if cache_entry.exists():
+                    shutil.rmtree(cache_entry)
+                os.rename(temporary, cache_entry)
+            downgrade_cache_entry_lock(lock)
+            mark_cache_entry_used(cache_entry)
+            yield cache_entry / "source"
     finally:
         if temporary.exists():
             shutil.rmtree(temporary)

@@ -13,6 +13,7 @@ from typing import Any
 
 from ai_codescan.artifact_id import normalize_artifact_id
 from ai_codescan.ast.runner import AstJob
+from ai_codescan.cache_gc import cache_entry_lock, mark_cache_entry_used
 from ai_codescan.cache_state import _scanner_files, _tool_identity
 from ai_codescan.manifest import build_manifest
 from ai_codescan.source_paths import SourcePathError, resolve_contained_file
@@ -170,15 +171,12 @@ def _cache_entry(cache_root: Path, project_id: str, fingerprint: str) -> Path:
     return cache_root / "prep-projects" / normalize_artifact_id(project_id) / fingerprint
 
 
-def load_project_prep_artifacts(
-    cache_root: Path,
+def _load_project_prep_entry(
+    entry: Path,
     *,
-    project_id: str,
     fingerprint: str,
     snapshot_root: Path,
 ) -> ProjectPrepArtifacts | None:
-    """Load one complete project artifact set and reject changed files."""
-    entry = _cache_entry(cache_root, project_id, fingerprint)
     records_path = entry / "ast.json"
     lookup_path = entry / "scip.json"
     marker_path = entry / "complete.json"
@@ -225,6 +223,26 @@ def load_project_prep_artifacts(
     return ProjectPrepArtifacts(records=restored_records, scip_lookup=lookup)
 
 
+def load_project_prep_artifacts(
+    cache_root: Path,
+    *,
+    project_id: str,
+    fingerprint: str,
+    snapshot_root: Path,
+) -> ProjectPrepArtifacts | None:
+    """Load one complete project artifact set and reject changed files."""
+    entry = _cache_entry(cache_root, project_id, fingerprint)
+    with cache_entry_lock(entry):
+        artifacts = _load_project_prep_entry(
+            entry,
+            fingerprint=fingerprint,
+            snapshot_root=snapshot_root,
+        )
+        if artifacts is not None:
+            mark_cache_entry_used(entry)
+        return artifacts
+
+
 def publish_project_prep_artifacts(
     cache_root: Path,
     *,
@@ -235,26 +253,27 @@ def publish_project_prep_artifacts(
 ) -> None:
     """Publish one complete project artifact set through an atomic rename."""
     entry = _cache_entry(cache_root, project_id, fingerprint)
-    if entry.exists():
-        shutil.rmtree(entry)
-    entry.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=".pending-", dir=entry.parent))
-    try:
-        records = _serialized_records(snapshot_root, artifacts.records)
-        lookup = _serialized_lookup(snapshot_root, artifacts.scip_lookup)
-        (temporary / "ast.json").write_bytes(records)
-        (temporary / "scip.json").write_bytes(lookup)
-        marker = {
-            "ast_sha256": hashlib.sha256(records).hexdigest(),
-            "fingerprint": fingerprint,
-            "scip_sha256": hashlib.sha256(lookup).hexdigest(),
-            "version": _PROJECT_CACHE_VERSION,
-        }
-        (temporary / "complete.json").write_text(
-            json.dumps(marker, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        os.rename(temporary, entry)
-    finally:
-        if temporary.exists():
-            shutil.rmtree(temporary)
+    with cache_entry_lock(entry, exclusive=True):
+        if entry.exists():
+            shutil.rmtree(entry)
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        temporary = Path(tempfile.mkdtemp(prefix=".pending-", dir=entry.parent))
+        try:
+            records = _serialized_records(snapshot_root, artifacts.records)
+            lookup = _serialized_lookup(snapshot_root, artifacts.scip_lookup)
+            (temporary / "ast.json").write_bytes(records)
+            (temporary / "scip.json").write_bytes(lookup)
+            marker = {
+                "ast_sha256": hashlib.sha256(records).hexdigest(),
+                "fingerprint": fingerprint,
+                "scip_sha256": hashlib.sha256(lookup).hexdigest(),
+                "version": _PROJECT_CACHE_VERSION,
+            }
+            (temporary / "complete.json").write_text(
+                json.dumps(marker, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            os.rename(temporary, entry)
+        finally:
+            if temporary.exists():
+                shutil.rmtree(temporary)
