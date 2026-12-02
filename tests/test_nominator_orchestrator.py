@@ -53,8 +53,25 @@ def _seed_cross_file_calls(
         "INSERT INTO symbols VALUES ('S2', 'query', 'function', ?, 1, 1, NULL, 'query')",
         [callee_file.as_posix()],
     )
-    conn.execute("INSERT INTO xrefs VALUES ('S0', 'S1', 'call', ?, 1)", [caller_file.as_posix()])
-    conn.execute("INSERT INTO xrefs VALUES ('S1', 'S2', 'call', ?, 2)", [source_file.as_posix()])
+    conn.execute(
+        "INSERT INTO xrefs (caller_id, callee_id, kind, file, line) "
+        "VALUES ('S0', 'S1', 'call', ?, 1)",
+        [caller_file.as_posix()],
+    )
+    conn.execute(
+        "INSERT INTO xrefs (caller_id, callee_id, kind, file, line) "
+        "VALUES ('S1', 'S2', 'call', ?, 2)",
+        [source_file.as_posix()],
+    )
+    conn.execute(
+        """
+        INSERT INTO xrefs (
+            caller_id, callee_id, kind, file, line,
+            callee_text, callee_resolution
+        ) VALUES ('S1', NULL, 'call', ?, 3, 'client[method](value)', 'unresolved')
+        """,
+        [source_file.as_posix()],
+    )
 
 
 def _read_batch_candidates(run_dir: Path) -> list[dict[str, object]]:
@@ -72,6 +89,14 @@ def _assert_staged_review_context(run_dir: Path, candidate: dict[str, Any]) -> N
     assert context["data_flow"][0]["file"] == "x.ts"
     assert context["callers"][0]["caller"] == "route"
     assert context["callees"][0]["callee"] == "query"
+    assert context["unresolved_calls"] == [
+        {
+            "callee": "client[method](value)",
+            "file": "x.ts",
+            "line": 3,
+            "resolution": "unresolved",
+        }
+    ]
     staged_flow = next(item for item in _read_batch_candidates(run_dir) if item["id"] == "A-F1")
     assert staged_flow["review_context"] == context
 

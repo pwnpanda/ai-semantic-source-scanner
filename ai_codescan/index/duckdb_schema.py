@@ -29,7 +29,10 @@ CREATE TABLE IF NOT EXISTS xrefs (
   callee_id VARCHAR,
   kind VARCHAR NOT NULL,
   file VARCHAR,
-  line INTEGER
+  line INTEGER,
+  callee_text VARCHAR,
+  caller_resolution VARCHAR NOT NULL DEFAULT 'unresolved',
+  callee_resolution VARCHAR NOT NULL DEFAULT 'unresolved'
 );
 
 CREATE TABLE IF NOT EXISTS taint_sources (
@@ -139,6 +142,16 @@ CREATE TABLE IF NOT EXISTS entrypoints (
 );
 """
 
+XREFS_MIGRATION_DDL = """
+ALTER TABLE xrefs ADD COLUMN IF NOT EXISTS callee_text VARCHAR;
+ALTER TABLE xrefs ADD COLUMN IF NOT EXISTS
+  caller_resolution VARCHAR DEFAULT 'unresolved';
+ALTER TABLE xrefs ADD COLUMN IF NOT EXISTS
+  callee_resolution VARCHAR DEFAULT 'unresolved';
+UPDATE xrefs SET caller_resolution = 'unresolved' WHERE caller_resolution IS NULL;
+UPDATE xrefs SET callee_resolution = 'unresolved' WHERE callee_resolution IS NULL;
+"""
+
 PHASE2_RESERVED_DDL = """
 CREATE TABLE IF NOT EXISTS storage_locations (
   storage_id VARCHAR PRIMARY KEY,
@@ -196,5 +209,6 @@ GROUP BY ts2.symbol_id, ts.symbol_id;
 def apply_schema(conn: duckdb.DuckDBPyConnection) -> None:
     """Apply Phase 1 + Phase 2-reserved tables and the navigation views."""
     conn.execute(PHASE1_TABLES_DDL)
+    conn.execute(XREFS_MIGRATION_DDL)
     conn.execute(PHASE2_RESERVED_DDL)
     conn.execute(VIEWS_DDL)

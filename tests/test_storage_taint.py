@@ -381,7 +381,7 @@ def test_run_full_fixpoint_no_snapshot_still_runs(tmp_path: Path) -> None:
 
 def _seed_xref(conn: duckdb.DuckDBPyConnection, file: str, line: int) -> None:
     conn.execute(
-        "INSERT INTO xrefs VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO xrefs (caller_id, callee_id, kind, file, line) VALUES (?, ?, ?, ?, ?)",
         [None, None, "call", file, line],
     )
 
