@@ -5,16 +5,21 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
-_CACHE_VERSION = 1
+_CACHE_VERSION = 2
+_MAX_CACHE_AGE_SECONDS = 30 * 24 * 60 * 60
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SAFE_KEY = re.compile(r"^[a-f0-9]{64}$")
+
+log = logging.getLogger(__name__)
 
 
 def _entry_path(cache_root: Path, stage: str, key: str) -> Path:
@@ -29,7 +34,15 @@ def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _read_valid_completion(entry: Path, *, stage: str, key: str) -> bytes | None:
+def _read_valid_completion(
+    entry: Path,
+    *,
+    stage: str,
+    key: str,
+    now: float | None = None,
+) -> bytes | None:
+    if not entry.is_dir() or entry.is_symlink():
+        return None
     manifest_path = entry / "manifest.json"
     completion_path = entry / "completion.txt"
     if (
@@ -44,14 +57,21 @@ def _read_valid_completion(entry: Path, *, stage: str, key: str) -> bytes | None
         completion = completion_path.read_bytes()
     except (OSError, json.JSONDecodeError):
         return None
+    created_at = manifest.get("created_at") if isinstance(manifest, dict) else None
+    if isinstance(created_at, bool) or not isinstance(created_at, (int, float)):
+        return None
     expected = {
+        "created_at": created_at,
         "key": key,
         "sha256": _digest(completion),
         "size": len(completion),
         "stage": stage,
         "version": _CACHE_VERSION,
     }
-    return completion if manifest == expected else None
+    current_time = time.time() if now is None else now
+    if manifest != expected or current_time - created_at > _MAX_CACHE_AGE_SECONDS:
+        return None
+    return completion
 
 
 def restore_completion(
@@ -66,6 +86,10 @@ def restore_completion(
     completion = _read_valid_completion(entry, stage=stage, key=key)
     if completion is None:
         return False
+    try:
+        os.utime(entry, None)
+    except OSError as exc:
+        log.debug("could not update model cache access time for %s: %s", entry, exc)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=output_path.parent, delete=False) as handle:
         handle.write(completion)
@@ -86,12 +110,18 @@ def publish_completion(
     completion = input_path.read_bytes()
     if _read_valid_completion(entry, stage=stage, key=key) is not None:
         return
+    if entry.exists():
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
     stage_dir = entry.parent
     stage_dir.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=".pending-", dir=stage_dir))
     try:
         (temporary / "completion.txt").write_bytes(completion)
         manifest = {
+            "created_at": time.time(),
             "key": key,
             "sha256": _digest(completion),
             "size": len(completion),
