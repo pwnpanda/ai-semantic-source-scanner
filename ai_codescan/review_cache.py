@@ -4,13 +4,32 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from ai_codescan.llm import LLMConfig
 from ai_codescan.manifest import build_manifest
 
 _REVIEW_CACHE_VERSION = 1
+
+
+def _provider_cli_identity(provider: str) -> dict[str, Any]:
+    executable = shutil.which(provider)
+    if executable is None:
+        return {"available": False}
+    path = Path(executable).resolve()
+    try:
+        stat = path.stat()
+    except OSError:
+        return {"available": False, "path": path.as_posix()}
+    return {
+        "available": True,
+        "modified_ns": stat.st_mtime_ns,
+        "path": path.as_posix(),
+        "size": stat.st_size,
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +58,7 @@ def build_review_cache_key(evidence_fingerprint: str, llm: LLMConfig) -> ReviewC
             "evidence_fingerprint": evidence_fingerprint,
             "model": model,
             "provider": llm.provider,
+            "provider_cli": _provider_cli_identity(llm.provider),
             "version": _REVIEW_CACHE_VERSION,
         },
         sort_keys=True,
@@ -62,6 +82,7 @@ def build_llm_context_fingerprint(llm: LLMConfig, *, source_root: Path) -> str:
             "files": files,
             "model": llm.model or "",
             "provider": llm.provider,
+            "provider_cli": _provider_cli_identity(llm.provider),
             "source_exists": source_root.is_dir(),
             "version": _REVIEW_CACHE_VERSION,
         },
