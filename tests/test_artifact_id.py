@@ -102,6 +102,7 @@ def test_codeql_direct_entrypoints_keep_all_paths_inside_cache(
     monkeypatch.setattr(codeql, "_ensure_codeql_on_path", lambda: None)
     monkeypatch.setattr(codeql, "_codeql_version", lambda: "2.23.0")
     monkeypatch.setattr(codeql, "ensure_query_pack", lambda _language: None)
+    monkeypatch.setattr(codeql, "_resolved_queries_identity", lambda _suite: "query-key")
 
     def fake_codeql_run(argv: list[str], **_kwargs: object) -> None:
         calls.append(argv)
@@ -109,6 +110,12 @@ def test_codeql_direct_entrypoints_keep_all_paths_inside_cache(
             database = Path(argv[3])
             database.mkdir(parents=True)
             (database / "codeql-database.yml").touch()
+        if argv[1:3] == ["database", "analyze"]:
+            output = Path(argv[argv.index("--output") + 1])
+            output.write_text(
+                json.dumps({"version": "2.1.0", "runs": []}) + "\n",
+                encoding="utf-8",
+            )
 
     monkeypatch.setattr(codeql.subprocess, "run", fake_codeql_run)
 
