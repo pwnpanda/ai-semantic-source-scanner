@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pytest
@@ -35,6 +36,44 @@ def _seed_flow(conn: duckdb.DuckDBPyConnection) -> None:
         "('F1', 'T1', 'K1', 'CWE-89', 'codeql', '[]', '/sarif', 'definite')"
     )
     conn.execute("INSERT INTO entrypoints VALUES ('S1', 'http_route', 'app.post', '/abs/x.ts', 1)")
+
+
+def _seed_cross_file_calls(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    caller_file: Path,
+    source_file: Path,
+    callee_file: Path,
+) -> None:
+    conn.execute(
+        "INSERT INTO symbols VALUES ('S0', 'route', 'function', ?, 1, 1, NULL, 'route')",
+        [caller_file.as_posix()],
+    )
+    conn.execute(
+        "INSERT INTO symbols VALUES ('S2', 'query', 'function', ?, 1, 1, NULL, 'query')",
+        [callee_file.as_posix()],
+    )
+    conn.execute("INSERT INTO xrefs VALUES ('S0', 'S1', 'call', ?, 1)", [caller_file.as_posix()])
+    conn.execute("INSERT INTO xrefs VALUES ('S1', 'S2', 'call', ?, 2)", [source_file.as_posix()])
+
+
+def _read_batch_candidates(run_dir: Path) -> list[dict[str, object]]:
+    batches = sorted((run_dir / "nomination_batches").glob("batch-*.json"))
+    return [
+        candidate
+        for path in batches
+        for candidate in json.loads(path.read_text(encoding="utf-8"))["candidates"]
+    ]
+
+
+def _assert_staged_review_context(run_dir: Path, candidate: dict[str, Any]) -> None:
+    context = candidate["review_context"]
+    assert context["routes"][0]["signature"] == "app.post"
+    assert context["data_flow"][0]["file"] == "x.ts"
+    assert context["callers"][0]["caller"] == "route"
+    assert context["callees"][0]["callee"] == "query"
+    staged_flow = next(item for item in _read_batch_candidates(run_dir) if item["id"] == "A-F1")
+    assert staged_flow["review_context"] == context
 
 
 def test_build_queue_includes_stream_a_for_each_flow(tmp_path: Path) -> None:
@@ -221,6 +260,10 @@ def test_run_nominator_stages_scores_and_bundles(
     source.mkdir()
     source_file = source / "x.ts"
     source_file.write_text("const id = req.body.id\nawait db.query(id)\n", encoding="utf-8")
+    caller_file = source / "router.ts"
+    caller_file.write_text("handler(request)\n", encoding="utf-8")
+    callee_file = source / "database.ts"
+    callee_file.write_text("export function query() {}\n", encoding="utf-8")
 
     db = repo_dir / "index.duckdb"
     conn = duckdb.connect(str(db))
@@ -229,6 +272,12 @@ def test_run_nominator_stages_scores_and_bundles(
     conn.execute(
         "INSERT INTO symbols VALUES ('S1', 'sym1', 'function', ?, 1, 2, NULL, 'handler')",
         [source_file.as_posix()],
+    )
+    _seed_cross_file_calls(
+        conn,
+        caller_file=caller_file,
+        source_file=source_file,
+        callee_file=callee_file,
     )
     conn.execute(
         "INSERT INTO taint_sources VALUES ('T1', 'S1', 'http.body', 'id', ?)",
@@ -265,6 +314,7 @@ def test_run_nominator_stages_scores_and_bundles(
     ]
     assert queued[0]["score_label"] in {"medium", "high"}
     assert Path(queued[0]["bundle_json"]).is_file()
+    _assert_staged_review_context(state.run_dir, queued[0])
     conn = duckdb.connect(str(db), read_only=True)
     try:
         row = conn.execute(

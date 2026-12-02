@@ -15,6 +15,34 @@ from ai_codescan.source_paths import SourcePathError, resolve_contained_file
 _DEFAULT_CONTEXT_LINES = 5
 _MIN_FLOW_STEP_FIELDS = 2
 _TRUNCATE_KEEP_EXCERPTS = 2
+_COMPACT_CALL_LIMIT = 4
+_COMPACT_FLOW_LIMIT = 5
+_COMPACT_ROUTE_LIMIT = 3
+_COMPACT_CODE_LIMIT = 400
+_INCOMING_CALL_QUERY = """
+    SELECT DISTINCT
+        caller.display_name, caller.sym,
+        callee.display_name, callee.sym,
+        caller.file, caller.range_start, xrefs.kind
+    FROM xrefs
+    JOIN symbols AS caller ON caller.id = xrefs.caller_id
+    JOIN symbols AS callee ON callee.id = xrefs.callee_id
+    WHERE callee.file = ANY(?)
+    ORDER BY caller.file, caller.range_start
+    LIMIT ?
+"""
+_OUTGOING_CALL_QUERY = """
+    SELECT DISTINCT
+        caller.display_name, caller.sym,
+        callee.display_name, callee.sym,
+        callee.file, callee.range_start, xrefs.kind
+    FROM xrefs
+    JOIN symbols AS caller ON caller.id = xrefs.caller_id
+    JOIN symbols AS callee ON callee.id = xrefs.callee_id
+    WHERE caller.file = ANY(?)
+    ORDER BY callee.file, callee.range_start
+    LIMIT ?
+"""
 _CONFIG_SECRET_KEY_RE = re.compile(
     r"(?i)^\s*(?P<quote>[\"']?)[A-Za-z0-9_.-]*"
     r"(?:user[-_.]?info|password|secret|token|api[-_.]?key|credential)"
@@ -96,6 +124,90 @@ class _EvidenceMetadata:
     sink_class: str
     parameterization: str
     flow_steps: list[tuple[str, int]]
+
+
+def _compact_path(path: str, source_root: Path) -> str:
+    try:
+        return Path(path).resolve().relative_to(source_root.resolve()).as_posix()
+    except ValueError:
+        return Path(path).as_posix()
+
+
+def _compact_calls(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    files: set[str],
+    source_root: Path,
+    incoming: bool,
+) -> list[dict[str, Any]]:
+    if not files:
+        return []
+    query = _INCOMING_CALL_QUERY if incoming else _OUTGOING_CALL_QUERY
+    rows = conn.execute(query, [sorted(files), _COMPACT_CALL_LIMIT]).fetchall()
+    calls: list[dict[str, Any]] = []
+    for caller_name, caller_sym, callee_name, callee_sym, file, line, kind in rows:
+        calls.append(
+            {
+                "caller": str(caller_name or caller_sym or ""),
+                "callee": str(callee_name or callee_sym or ""),
+                "file": _compact_path(str(file or ""), source_root),
+                "kind": str(kind or "call"),
+                "line": int(line or 0),
+            }
+        )
+    return calls
+
+
+def build_compact_review_context(
+    conn: duckdb.DuckDBPyConnection,
+    bundle: EvidenceBundle,
+    *,
+    source_root: Path,
+) -> dict[str, list[dict[str, Any]]]:
+    """Build bounded cross-file context for one nomination prompt.
+
+    Args:
+        conn: The repository index connection.
+        bundle: The complete evidence bundle for one candidate.
+        source_root: The source snapshot root.
+
+    Returns:
+        Nearby routes, flow excerpts, callers, and callees with hard size limits.
+    """
+    files = {excerpt.file for excerpt in bundle.excerpts if excerpt.file}
+    routes = [
+        {
+            "file": _compact_path(entrypoint.file, source_root),
+            "kind": entrypoint.kind,
+            "line": entrypoint.line,
+            "signature": entrypoint.signature,
+        }
+        for entrypoint in bundle.entrypoints[:_COMPACT_ROUTE_LIMIT]
+    ]
+    data_flow = [
+        {
+            "code": excerpt.code_excerpt[:_COMPACT_CODE_LIMIT],
+            "file": _compact_path(excerpt.file, source_root),
+            "line": excerpt.line,
+        }
+        for excerpt in bundle.excerpts[:_COMPACT_FLOW_LIMIT]
+    ]
+    return {
+        "routes": routes,
+        "data_flow": data_flow,
+        "callers": _compact_calls(
+            conn,
+            files=files,
+            source_root=source_root,
+            incoming=True,
+        ),
+        "callees": _compact_calls(
+            conn,
+            files=files,
+            source_root=source_root,
+            incoming=False,
+        ),
+    }
 
 
 def _redact_config_line(line: str) -> str:
