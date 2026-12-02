@@ -43,6 +43,17 @@ _OUTGOING_CALL_QUERY = """
     ORDER BY callee.file, callee.range_start
     LIMIT ?
 """
+_UNRESOLVED_CALL_QUERY = """
+    SELECT DISTINCT callee_text, file, line, callee_resolution
+    FROM xrefs
+    WHERE file = ANY(?)
+      AND kind = 'call'
+      AND callee_id IS NULL
+      AND callee_text IS NOT NULL
+      AND callee_text != ''
+    ORDER BY file, line, callee_text
+    LIMIT ?
+"""
 _CONFIG_SECRET_KEY_RE = re.compile(
     r"(?i)^\s*(?P<quote>[\"']?)[A-Za-z0-9_.-]*"
     r"(?:user[-_.]?info|password|secret|token|api[-_.]?key|credential)"
@@ -158,6 +169,29 @@ def _compact_calls(
     return calls
 
 
+def _compact_unresolved_calls(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    files: set[str],
+    source_root: Path,
+) -> list[dict[str, Any]]:
+    if not files:
+        return []
+    rows = conn.execute(
+        _UNRESOLVED_CALL_QUERY,
+        [sorted(files), _COMPACT_CALL_LIMIT],
+    ).fetchall()
+    return [
+        {
+            "callee": str(callee_text),
+            "file": _compact_path(str(file), source_root),
+            "line": int(line or 0),
+            "resolution": str(resolution or "unresolved"),
+        }
+        for callee_text, file, line, resolution in rows
+    ]
+
+
 def build_compact_review_context(
     conn: duckdb.DuckDBPyConnection,
     bundle: EvidenceBundle,
@@ -206,6 +240,11 @@ def build_compact_review_context(
             files=files,
             source_root=source_root,
             incoming=False,
+        ),
+        "unresolved_calls": _compact_unresolved_calls(
+            conn,
+            files=files,
+            source_root=source_root,
         ),
     }
 

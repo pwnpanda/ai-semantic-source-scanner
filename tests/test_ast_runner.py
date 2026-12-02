@@ -8,7 +8,7 @@ import pytest
 
 from ai_codescan.ast import runner as runner_mod
 from ai_codescan.ast.runner import AstJob, run_jobs
-from ai_codescan.index.duckdb_ingest import ingest
+from ai_codescan.index.duckdb_ingest import ingest, resolve_repository_xrefs
 from ai_codescan.index.duckdb_schema import apply_schema
 
 
@@ -44,6 +44,7 @@ def test_typescript_ast_calls_create_call_graph_edges(tmp_path: Path) -> None:
         project_id="app",
         snapshot_root=tmp_path,
     )
+    resolve_repository_xrefs(conn)
 
     edge = conn.execute(
         """

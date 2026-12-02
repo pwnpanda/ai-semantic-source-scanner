@@ -26,6 +26,7 @@ from ai_codescan.entrypoints.detectors import Entrypoint, detect_entrypoints
 from ai_codescan.entrypoints.ingest import ingest_entrypoints
 from ai_codescan.entrypoints.render import render_entrypoints_md
 from ai_codescan.index.duckdb_ingest import ingest as duckdb_ingest
+from ai_codescan.index.duckdb_ingest import resolve_repository_xrefs
 from ai_codescan.index.duckdb_schema import apply_schema
 from ai_codescan.index.scip import (
     ScipDependenciesUnavailableError,
@@ -763,6 +764,8 @@ def _index_projects(
             scip_lookup=scip_lookup,
             snapshot_root=snapshot_root,
         )
+    resolution_stats = resolve_repository_xrefs(conn)
+    log.info("repository call resolution: %s", resolution_stats)
 
 
 def _index_projects_with_cache(
@@ -815,6 +818,8 @@ def _index_projects_with_cache(
             scip_lookup=artifacts.scip_lookup,
             snapshot_root=snapshot_root,
         )
+    resolution_stats = resolve_repository_xrefs(conn)
+    log.info("repository call resolution: %s", resolution_stats)
     return had_gaps
 
 

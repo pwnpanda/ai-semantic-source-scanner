@@ -5,7 +5,7 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from ai_codescan.index.duckdb_ingest import ingest
+from ai_codescan.index.duckdb_ingest import ingest, resolve_repository_xrefs
 from ai_codescan.index.duckdb_schema import apply_schema
 from ai_codescan.source_paths import SourcePathError
 
@@ -41,6 +41,31 @@ def test_apply_schema_is_idempotent(tmp_path: Path) -> None:
     row = conn.execute("SELECT COUNT(*) FROM files").fetchone()
     assert row is not None
     assert row[0] == 0
+
+
+def test_apply_schema_migrates_legacy_xrefs(tmp_path: Path) -> None:
+    conn = duckdb.connect(str(tmp_path / "legacy.duckdb"))
+    conn.execute(
+        """
+        CREATE TABLE xrefs (
+            caller_id VARCHAR,
+            callee_id VARCHAR,
+            kind VARCHAR NOT NULL,
+            file VARCHAR,
+            line INTEGER
+        )
+        """
+    )
+    conn.execute("INSERT INTO xrefs VALUES ('caller', NULL, 'call', '/x.ts', 2)")
+
+    apply_schema(conn)
+    apply_schema(conn)
+
+    columns = {row[1] for row in conn.execute("PRAGMA table_info('xrefs')").fetchall()}
+    assert {"callee_text", "caller_resolution", "callee_resolution"} <= columns
+    assert conn.execute(
+        "SELECT callee_text, caller_resolution, callee_resolution FROM xrefs"
+    ).fetchone() == (None, "unresolved", "unresolved")
 
 
 def test_views_for_source_sink_navigation(tmp_path: Path) -> None:
@@ -95,6 +120,7 @@ def test_ingest_files_and_symbols(tmp_path: Path) -> None:
         project_id="p",
         snapshot_root=source_root,
     )
+    resolve_repository_xrefs(conn)
     rows = conn.execute("SELECT id, kind, display_name FROM symbols").fetchall()
     assert ("synthetic:abc123", "function", "greet") in rows
     xref_rows = conn.execute("SELECT caller_id, callee_id, kind, file, line FROM xrefs").fetchall()
@@ -158,6 +184,7 @@ def test_ingest_resolves_unique_tree_sitter_calls_across_files(tmp_path: Path) -
         project_id="app",
         snapshot_root=source_root,
     )
+    resolve_repository_xrefs(conn)
 
     edges = conn.execute("SELECT caller_id, callee_id FROM xrefs ORDER BY caller_id").fetchall()
     assert edges == [
@@ -212,10 +239,137 @@ def test_ingest_leaves_ambiguous_tree_sitter_callee_unresolved(tmp_path: Path) -
         project_id="app",
         snapshot_root=source_root,
     )
+    resolve_repository_xrefs(conn)
 
-    assert conn.execute("SELECT caller_id, callee_id FROM xrefs").fetchone() == (
-        "synthetic:caller",
-        None,
+    assert conn.execute(
+        "SELECT caller_id, callee_id, callee_text, callee_resolution FROM xrefs"
+    ).fetchone() == ("synthetic:caller", None, "query(value)", "ambiguous")
+
+
+def test_resolver_links_calls_between_projects(tmp_path: Path) -> None:
+    source_root = tmp_path / "source"
+    caller_root = source_root / "packages" / "api"
+    target_root = source_root / "packages" / "shared"
+    caller_root.mkdir(parents=True)
+    target_root.mkdir(parents=True)
+    caller = caller_root / "handler.ts"
+    target = target_root / "target.ts"
+    caller.write_text("function handler() { return target(); }\n", encoding="utf-8")
+    target.write_text("function target() { return true; }\n", encoding="utf-8")
+    conn = duckdb.connect(str(tmp_path / "monorepo.duckdb"))
+    apply_schema(conn)
+
+    ingest(
+        conn,
+        files=[{"file": caller.as_posix(), "lang": "ts"}],
+        symbols=[
+            {
+                "file": caller.as_posix(),
+                "kind": "function",
+                "name": "handler",
+                "range": [1, 1],
+                "syntheticId": "synthetic:handler",
+            }
+        ],
+        xrefs=[
+            {
+                "file": caller.as_posix(),
+                "kind": "call",
+                "line": 1,
+                "calleeText": "target()",
+            }
+        ],
+        scip_lookup={},
+        project_id="api",
+        snapshot_root=source_root,
+    )
+    ingest(
+        conn,
+        files=[{"file": target.as_posix(), "lang": "ts"}],
+        symbols=[
+            {
+                "file": target.as_posix(),
+                "kind": "function",
+                "name": "target",
+                "range": [1, 1],
+                "syntheticId": "synthetic:target",
+            }
+        ],
+        xrefs=[],
+        scip_lookup={},
+        project_id="shared",
+        snapshot_root=source_root,
+    )
+
+    stats = resolve_repository_xrefs(conn)
+
+    assert stats == {"unique-name": 1}
+    assert conn.execute(
+        """
+        SELECT caller_id, callee_id, callee_text,
+               caller_resolution, callee_resolution
+        FROM xrefs
+        """
+    ).fetchone() == (
+        "synthetic:handler",
+        "synthetic:target",
+        "target()",
+        "containing-symbol",
+        "unique-name",
+    )
+
+
+def test_resolver_uses_file_qualifier_for_duplicate_names(tmp_path: Path) -> None:
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    caller = source_root / "handler.ts"
+    database = source_root / "database.ts"
+    cache = source_root / "cache.ts"
+    for path in (caller, database, cache):
+        path.write_text("line one\nline two\n", encoding="utf-8")
+    conn = duckdb.connect(str(tmp_path / "qualified.duckdb"))
+    apply_schema(conn)
+    symbols = [
+        {
+            "file": caller.as_posix(),
+            "kind": "function",
+            "name": "handler",
+            "range": [1, 2],
+            "syntheticId": "synthetic:handler",
+        },
+        *[
+            {
+                "file": path.as_posix(),
+                "kind": "function",
+                "name": "query",
+                "range": [1, 2],
+                "syntheticId": f"synthetic:{path.stem}-query",
+            }
+            for path in (database, cache)
+        ],
+    ]
+    ingest(
+        conn,
+        files=[{"file": path.as_posix(), "lang": "ts"} for path in (caller, database, cache)],
+        symbols=symbols,
+        xrefs=[
+            {
+                "file": caller.as_posix(),
+                "kind": "call",
+                "line": 2,
+                "calleeText": "database.query(value)",
+            }
+        ],
+        scip_lookup={},
+        project_id="app",
+        snapshot_root=source_root,
+    )
+
+    resolve_repository_xrefs(conn)
+
+    assert conn.execute("SELECT callee_id, callee_resolution FROM xrefs").fetchone() == (
+        "synthetic:database-query",
+        "qualified-name",
     )
 
 
@@ -297,6 +451,7 @@ def test_ingest_resolved_calls_use_scip_symbol_ids(tmp_path: Path) -> None:
         project_id="app",
         snapshot_root=source_root,
     )
+    resolve_repository_xrefs(conn)
 
     assert conn.execute("SELECT caller_id, callee_id FROM xrefs").fetchone() == (
         "scip:caller",

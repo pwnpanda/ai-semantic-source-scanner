@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -149,14 +150,15 @@ def _caller_at_line(index: _SymbolIndex, file: str, line: int) -> str | None:
     return narrowest.symbol_id
 
 
-def _direct_callee_name(callee_text: object) -> str | None:
+def _direct_callee(callee_text: object) -> tuple[str, str] | None:
     text = str(callee_text or "").strip()
     if not text:
         return None
     expression = text.split("(", 1)[0].strip()
     if not _DIRECT_CALLEE_RE.fullmatch(expression):
         return None
-    return re.split(r"\.|::|->|\?\.", expression)[-1]
+    normalized = re.sub(r"::|->|\?\.", ".", expression)
+    return normalized, normalized.rsplit(".", 1)[-1]
 
 
 def _callee_by_name(
@@ -164,17 +166,38 @@ def _callee_by_name(
     *,
     callee_text: object,
     caller_file: str,
-) -> str | None:
-    name = _direct_callee_name(callee_text)
-    if name is None:
-        return None
+) -> tuple[str | None, str]:
+    parsed = _direct_callee(callee_text)
+    if parsed is None:
+        return None, "unresolved"
+    expression, name = parsed
     candidates = index.by_name.get(name, [])
+    qualified = _qualified_callee(candidates, expression)
+    if qualified:
+        return qualified, "qualified-name"
     same_file = [symbol for symbol in candidates if symbol.file == caller_file]
     if len(same_file) == 1:
-        return same_file[0].symbol_id
+        return same_file[0].symbol_id, "same-file"
     if len(candidates) == 1:
-        return candidates[0].symbol_id
-    return None
+        return candidates[0].symbol_id, "unique-name"
+    return None, "ambiguous" if candidates else "unresolved"
+
+
+def _qualified_callee(candidates: list[_ResolvedSymbol], expression: str) -> str | None:
+    if "." not in expression:
+        return None
+    exact = [
+        symbol for symbol in candidates if re.sub(r"::|->|\?\.", ".", symbol.name) == expression
+    ]
+    if len(exact) == 1:
+        return exact[0].symbol_id
+    qualifier = expression.rsplit(".", 1)[0].rsplit(".", 1)[-1]
+    qualified = [
+        symbol
+        for symbol in candidates
+        if Path(symbol.file).stem == qualifier or qualifier in Path(symbol.file).parts
+    ]
+    return qualified[0].symbol_id if len(qualified) == 1 else None
 
 
 def _explicit_symbol_id(
@@ -209,13 +232,13 @@ def _xref_rows(
             record.get("calleeSyntheticId"),
             index=index,
         )
-        if record["kind"] == "call" and file:
+        caller_resolution = "explicit" if caller_id else "unresolved"
+        callee_resolution = "explicit" if callee_id else "unresolved"
+        if record["kind"] == "call" and file and caller_id is None:
             caller_id = caller_id or _caller_at_line(index, file, line)
-            callee_id = callee_id or _callee_by_name(
-                index,
-                callee_text=record.get("calleeText"),
-                caller_file=file,
-            )
+            if caller_id:
+                caller_resolution = "containing-symbol"
+        callee_text = str(record.get("calleeText") or record.get("moduleSpecifier") or "")[:500]
         rows.append(
             (
                 caller_id,
@@ -223,9 +246,124 @@ def _xref_rows(
                 record["kind"],
                 file,
                 line,
+                callee_text or None,
+                caller_resolution,
+                callee_resolution,
             )
         )
     return rows
+
+
+def _indexed_symbols(conn: duckdb.DuckDBPyConnection) -> list[_ResolvedSymbol]:
+    rows = conn.execute(
+        """
+        SELECT id, kind, file, range_start, range_end,
+               COALESCE(NULLIF(display_name, ''), sym)
+        FROM symbols
+        """
+    ).fetchall()
+    return [
+        _ResolvedSymbol(
+            symbol_id=str(symbol_id),
+            synthetic_id=None,
+            kind=str(kind),
+            file=str(file),
+            start=int(start),
+            end=int(end),
+            name=str(name),
+        )
+        for symbol_id, kind, file, start, end, name in rows
+    ]
+
+
+def _resolved_caller(
+    index: _SymbolIndex,
+    *,
+    current_id: object,
+    current_resolution: object,
+    file: str,
+    line: int,
+) -> tuple[str | None, str]:
+    caller_id = str(current_id) if current_id else None
+    resolution = str(current_resolution or "unresolved")
+    if caller_id in index.known_ids and resolution == "explicit":
+        return caller_id, resolution
+    inferred = _caller_at_line(index, file, line)
+    if inferred:
+        return inferred, "containing-symbol"
+    if caller_id in index.known_ids:
+        return caller_id, "legacy"
+    return None, "unresolved"
+
+
+def _resolved_callee(
+    index: _SymbolIndex,
+    *,
+    current_id: object,
+    current_resolution: object,
+    callee_text: object,
+    caller_file: str,
+) -> tuple[str | None, str]:
+    callee_id = str(current_id) if current_id else None
+    resolution = str(current_resolution or "unresolved")
+    if callee_id in index.known_ids and resolution == "explicit":
+        return callee_id, resolution
+    if callee_text:
+        return _callee_by_name(index, callee_text=callee_text, caller_file=caller_file)
+    if callee_id in index.known_ids:
+        return callee_id, "legacy"
+    return None, "unresolved"
+
+
+def resolve_repository_xrefs(conn: duckdb.DuckDBPyConnection) -> dict[str, int]:
+    """Resolve call edges against all symbols after every subproject is indexed."""
+    index = _build_symbol_index(_indexed_symbols(conn))
+    rows = conn.execute(
+        """
+        SELECT rowid, caller_id, callee_id, file, line, callee_text,
+               caller_resolution, callee_resolution
+        FROM xrefs
+        WHERE kind = 'call' AND file IS NOT NULL
+        """
+    ).fetchall()
+    updates: list[tuple[object, ...]] = []
+    resolutions: Counter[str] = Counter()
+    for row_id, caller_id, callee_id, file, line, callee_text, caller_kind, callee_kind in rows:
+        resolved_caller, caller_resolution = _resolved_caller(
+            index,
+            current_id=caller_id,
+            current_resolution=caller_kind,
+            file=str(file),
+            line=int(line or 0),
+        )
+        resolved_callee, callee_resolution = _resolved_callee(
+            index,
+            current_id=callee_id,
+            current_resolution=callee_kind,
+            callee_text=callee_text,
+            caller_file=str(file),
+        )
+        resolutions[callee_resolution] += 1
+        updates.append(
+            (
+                resolved_caller,
+                resolved_callee,
+                caller_resolution,
+                callee_resolution,
+                row_id,
+            )
+        )
+    if updates:
+        conn.executemany(
+            """
+            UPDATE xrefs
+            SET caller_id = ?, callee_id = ?,
+                caller_resolution = ?, callee_resolution = ?
+            WHERE rowid = ?
+            """,
+            updates,
+        )
+    return dict(resolutions)
 
 
 def _insert_rows(conn: duckdb.DuckDBPyConnection, query: str, rows: list[tuple[Any, ...]]) -> None:
@@ -260,6 +398,11 @@ def ingest(  # noqa: PLR0913 - cohesive bulk-ingest entrypoint, kw-only args
     )
     _insert_rows(
         conn,
-        "INSERT INTO xrefs VALUES (?, ?, ?, ?, ?)",
+        """
+        INSERT INTO xrefs (
+            caller_id, callee_id, kind, file, line, callee_text,
+            caller_resolution, callee_resolution
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
         xref_rows,
     )
