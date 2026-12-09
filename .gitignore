@@ -15,10 +15,24 @@ workspace/
 # Kept locally for convenience; never committed.
 scan-results/
 
+# Client data guard: scan runs, reports, logs, and caches.
+# scripts/check_sensitive.py blocks these paths on commit and on push too.
+report/
+output/
+scan-*/
+.ai_codescan/
+codescan-*.log
+*.duckdb
+*.sarif
+!tests/fixtures/*.sarif
+flows.dot
+flows.svg
+.env
+.env.*
+*.ovpn
 
-# Local agent session state and scan output; never commit
+# Local agent session state: paths, project names, and session summaries.
 .context-handoff.json
 .claude-session-*.json
 .claude/
-flows.dot
-flows.svg
+.playwright-cli/

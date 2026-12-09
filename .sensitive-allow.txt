@@ -1,0 +1,10 @@
+# Reviewed ordinary words for the unknown-word layer of scripts/check_sensitive.py.
+# This file is public. Never add a client or engagement name here.
+# Words after "#" are ignored. Group entries by where they come from.
+
+# Python and git identifiers
+committer isascii islower isupper levelname maketrans noreply tokenizer vocab nrtu ovpn
+nordic norwegian
+
+# Invented names in tests/test_check_sensitive.py
+abcde acmewidgets boston brightwater flimbart kroll krollwidgets quorvane qxvz zorblex

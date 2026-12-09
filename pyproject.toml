@@ -60,7 +60,8 @@ ignore = ["S101"]
 exclude = ["eval-targets", "tests/fixtures"]
 
 [tool.ty.environment]
-root = ["ai_codescan", "tests"]
+# scripts/ holds standalone hook scripts that import each other by name.
+root = ["ai_codescan", "tests", "scripts"]
 
 [tool.ty.rules]
 # Strictness lifts beyond the default rule set. Each entry escalates a

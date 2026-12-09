@@ -319,6 +319,26 @@ make test           # pytest
 
 Quality gates: zero ruff warnings, zero ty errors, all tests green. ~158 tests, ~2 min.
 
+### Client data guard
+
+This repository is public. Scan output and client names must never enter it. [`AGENTS.md`](AGENTS.md) holds the rules. `CLAUDE.md` and `GEMINI.md` link to it.
+
+After each clone, install the hooks:
+
+```bash
+prek install
+```
+
+This installs a pre-commit hook and a pre-push hook. Both run `scripts/check_sensitive.py`. The hooks block scan output, agent session files, absolute home-directory paths, Nordic letters and domains, and private terms. The push hook also blocks unknown words: an added word that is not in the English dictionary, not already in the repository, and not in `.sensitive-allow.txt`. This catches new client names that no list knows yet.
+
+Private terms come from two sources. The first source is `~/.config/ai-codescan/sensitive-terms.txt`, one client or engagement name per line. The second source is the folder names in `~/Testing` and the target names in `~/.ai_codescan`, which the check reads on each run. Do not commit the term file. It names the clients. To use other paths, set `AI_CODESCAN_SENSITIVE_TERMS`, `AI_CODESCAN_ENGAGEMENT_ROOTS`, or `AI_CODESCAN_CACHE_ROOTS`. If the term file is missing, the hooks block every commit and push.
+
+To check a range by hand, run the push check:
+
+```bash
+PRE_COMMIT_FROM_REF=origin/dev PRE_COMMIT_TO_REF=HEAD python3 scripts/check_sensitive.py push
+```
+
 ---
 
 ## Pointers
