@@ -15,3 +15,10 @@ workspace/
 # Kept locally for convenience; never committed.
 scan-results/
 
+
+# Local agent session state and scan output; never commit
+.context-handoff.json
+.claude-session-*.json
+.claude/
+flows.dot
+flows.svg
