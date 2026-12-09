@@ -148,7 +148,13 @@ def test_leak_patterns(line: str, reason: str) -> None:
 
 @pytest.mark.parametrize(
     "line",
-    ["path = /usr/lib/python3", "--cache-dir /tmp/scan-" + "cache run", "if x.is_valid():"],
+    [
+        "path = /usr/lib/python3",
+        "--cache-dir /tmp/scan-" + "cache run",
+        "if x.is_valid():",
+        ".stage-node.is-selected {",
+        "name.no-wrap",
+    ],
 )
 def test_leak_patterns_ignore_normal_lines(line: str) -> None:
     assert cs.check_line("f", line, _rules(), False) == []
@@ -192,8 +198,8 @@ def test_cache_target_terms_skip_samples_and_strip_hashes(isolated_env: Path) ->
         "zeta-forms-0123456789abcdef",
     ]:
         (cache / name).mkdir(parents=True)
-    terms = sv.cache_target_terms([isolated_env / "cache"], {"express-ssrf"}, set())
-    assert terms == {"gizmo-master", "gizmo", "zeta-forms"}
+    terms = sv.cache_target_terms([isolated_env / "cache"], {"express-ssrf"})
+    assert terms == {"gizmo-master", "zeta-forms"}
 
 
 def test_repo_sample_names() -> None:

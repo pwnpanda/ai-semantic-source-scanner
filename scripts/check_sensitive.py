@@ -88,7 +88,7 @@ LEAK_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"[\u00e6\u00f8\u00e5\u00c6\u00d8\u00c5]"),
         "Nordic letter (client names and Norwegian text)",
     ),  # sensitive-check: allow
-    (re.compile(r"\b[\w-]+\.(no|se|dk|fi|is)\b(?![\w.-]*\()"), "Nordic domain"),
+    (re.compile(r"\b[\w-]+\.(no|se|dk|fi|is)(?![\w-])(?![\w.-]*\()"), "Nordic domain"),
 ]
 
 
@@ -288,7 +288,7 @@ def build_rules(terms: list[str], base: str | None, tip: str | None, unknown_blo
     # Derived terms are filtered by the dictionary only. The allow file and the
     # repository words must never be able to switch off a client name.
     derived = engagement_terms(engagement_roots, dictionary)
-    derived |= cache_target_terms(cache_roots, samples, dictionary)
+    derived |= cache_target_terms(cache_roots, samples)
     LOG.debug("%d terms from the term file, %d derived", len(terms), len(derived))
     long_terms, short_terms = split_terms([*terms, *sorted(derived)])
     return Rules(LEAK_PATTERNS, long_terms, short_terms, known, unknown_blocks)

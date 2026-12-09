@@ -60,7 +60,6 @@ _GENERIC_NAMES = frozenset(
 MIN_DERIVED_LETTERS = 4
 _SUFFIXES = ("ing", "ers", "ies", "ed", "es", "er", "ly", "s")
 _CACHE_HASH = re.compile(r"-[0-9a-f]{8,}$")
-_BRANCH_SUFFIX = re.compile(r"-(master|main|dev|develop)$")
 _SAMPLE_DIR = re.compile(r"^(?:eval-targets|tests/fixtures)/([^/]+)/")
 _NORDIC_FOLD = str.maketrans(
     {"\u00f8": "o", "\u00e6": "ae", "\u00e5": "a", "\u00d8": "O", "\u00c6": "AE", "\u00c5": "A"}
@@ -180,13 +179,14 @@ def repo_sample_names(paths: list[str]) -> set[str]:
     return names
 
 
-def cache_target_terms(
-    cache_roots: list[Path], sample_names: set[str], known: set[str]
-) -> set[str]:
+def cache_target_terms(cache_roots: list[Path], sample_names: set[str]) -> set[str]:
     """Derive terms from target folders in the scanner cache.
 
     The cache names each target ``<name>-<hash>``. Every name that is not an
-    eval target or a fixture of this repository is a scanned real target.
+    eval target or a fixture of this repository is a scanned real target. Only
+    the full name is a term: a shortened form such as "gizmo" from
+    "gizmo-master" can match ordinary code, and the unknown-word layer already
+    catches a new word.
     """
     terms = set()
     for root in cache_roots:
@@ -196,9 +196,6 @@ def cache_target_terms(
                 if name in sample_names or name == "evals" or name.startswith("tmp-"):
                     continue
                 terms.add(name)
-                stem = _BRANCH_SUFFIX.sub("", name)
-                if stem != name and not _all_known(stem, known):
-                    terms.add(stem)
     return terms
 
 
